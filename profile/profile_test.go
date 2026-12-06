@@ -533,10 +533,79 @@ func TestProfile_nameErrorsLatenciesAndDefaultHeaders(t *testing.T) {
 	c := prof.Calls()[0]
 	c.Record(10_000_000)
 	c.RecordError()
-	if c.Count() != 1 || c.Errors() != 1 || len(c.LatenciesMs()) != 1 {
-		t.Errorf("unexpected call stats: count=%d errs=%d lats=%v", c.Count(), c.Errors(), c.LatenciesMs())
+	if c.Count() != 1 || c.Errors() != 1 || c.LatencySnapshot().Count != 1 {
+		t.Errorf("unexpected call stats: count=%d errs=%d lats=%+v", c.Count(), c.Errors(), c.LatencySnapshot())
 	}
 	if s := c.String(); !strings.Contains(s, "get-users") || !strings.Contains(s, "Errors: 1") {
 		t.Errorf("String missing name or errors: %q", s)
+	}
+}
+
+func TestDataPoolAndFileTemplates(t *testing.T) {
+	ClearFilePoolCache()
+	dir := t.TempDir()
+
+	csvPath := filepath.Join(dir, "users.csv")
+	if err := os.WriteFile(csvPath, []byte("user_id,token\nu1,tok1\nu2,tok2\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	dp, err := LoadDataCSV(csvPath)
+	if err != nil {
+		t.Fatalf("LoadDataCSV: %v", err)
+	}
+	if dp.Len() != 2 {
+		t.Fatalf("dp.Len() = %d; want 2", dp.Len())
+	}
+
+	linesPath := filepath.Join(dir, "ids.txt")
+	if err := os.WriteFile(linesPath, []byte("item-a\n\nitem-b\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	prof, err := SingleCall("POST",
+		`http://x/users/{{ data "user_id" }}/{{ nextFile "`+filepath.ToSlash(linesPath)+`" }}`,
+		`{"pick":"{{ pickFile "`+filepath.ToSlash(linesPath)+`" }}"`,
+		"REST",
+		map[string]string{"Authorization": `Bearer {{ data "token" }}`},
+	)
+	if err != nil {
+		t.Fatalf("SingleCall: %v", err)
+	}
+	prof.SetDataPool(dp)
+
+	c := prof.NextCall()
+	u1, b1, h1, err := c.RenderRequest(prof.NextDataRow())
+	if err != nil {
+		t.Fatalf("RenderRequest 1: %v", err)
+	}
+	u2, _, h2, err := c.RenderRequest(prof.NextDataRow())
+	if err != nil {
+		t.Fatalf("RenderRequest 2: %v", err)
+	}
+	if u1 != "http://x/users/u1/item-a" || h1[0].Value != "Bearer tok1" {
+		t.Errorf("row 1 mismatch: url=%q hdrs=%+v", u1, h1)
+	}
+	if u2 != "http://x/users/u2/item-b" || h2[0].Value != "Bearer tok2" {
+		t.Errorf("row 2 mismatch: url=%q hdrs=%+v", u2, h2)
+	}
+	if !strings.Contains(b1, "item-a") && !strings.Contains(b1, "item-b") {
+		t.Errorf("pickFile body unexpected: %q", b1)
+	}
+}
+
+func TestCall_expectStatusValidation(t *testing.T) {
+	prof, err := LoadFromReader(strings.NewReader(`[{"Weight":1,"Method":"GET","URL":"http://x/","ExpectStatus":[200,204]}]`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	c := prof.Calls()[0]
+	if handled, ok := c.AcceptsStatus(204); !handled || !ok {
+		t.Errorf("AcceptsStatus(204) = %v,%v; want true,true", handled, ok)
+	}
+	if handled, ok := c.AcceptsStatus(201); !handled || ok {
+		t.Errorf("AcceptsStatus(201) = %v,%v; want true,false", handled, ok)
+	}
+	if _, err := LoadFromReader(strings.NewReader(`[{"Weight":1,"Method":"GET","URL":"http://x/","ExpectStatus":[999]}]`)); err == nil {
+		t.Error("expected error for invalid ExpectStatus 999")
 	}
 }
