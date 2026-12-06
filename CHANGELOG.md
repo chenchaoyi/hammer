@@ -2,6 +2,22 @@
 
 All notable changes to `hammer` are documented in this file.
 
+## [v1.7.0] - 2026-12-06
+
+### Added
+- **O(1) bounded-memory latency histogram** (`internal/hist`): exact nearest-rank percentiles up to 16,384 samples, transparently spilling into a ~24 KB logarithmic histogram (<1% max relative error) for multi-million-request soak tests, shared by both global and per-call metrics.
+- **High-precision deadline pacer + dynamic load shaping**: replaces raw `time.NewTicker` for accurate high-RPS pacing and adds `-ramp-up <duration>` and `-stages "<rps>:<dur>,..."`.
+- **`hammer probe` subcommand**: automated capacity / breaking-point discovery that steps RPS upward until an SLO fails or `-max-rps` is reached, reporting `max_safe_rps` and `breaking_rps` in text or `-output json`.
+- **`httptrace` phase timing & byte throughput**: reports `timing_ms` (`dns_avg_ms`, `conn_avg_ms`, `tls_avg_ms`, `ttfb_avg_ms`, `transfer_avg_ms`, `reused_conns`), `bytes_sent`, `bytes_received`, and `throughput_mb_per_sec`.
+- **Business-level response assertions**: `-expect-body-contains`, `-expect-body-not-contains`, and per-call `ExpectStatus`, `ExpectContains`, `ExpectNotContains` (failures recorded under category `"assertion"` and `error_samples`).
+- **CSV & file data pools**: `-data <file.csv>` with per-request correlated `{{ data "col" }}` expansion across URL/Body/Headers, plus cached `{{ pickFile "path" }}` and round-robin `{{ nextFile "path" }}` template helpers.
+- **Protocol, mTLS & multi-value headers**: `-http1`, `-disable-keepalive`, `-cert` / `-key` / `-cacert`, and multi-value repeatable `-header` support.
+- **Prometheus `/metrics` endpoint** alongside `/stats` when `-stats-addr` is enabled.
+- **TTY ASCII latency distribution histogram** in interactive text reports (kept off in pipes/CI/plain mode).
+- **`hammer completion <bash|zsh|fish>`** shell completion generator.
+- **Enhanced local chaos/benchmark server** (`cmd/testserver`): adds `-addr` flag and `/bench?delay=&jitter=&status=&error_rate=&size=`.
+- **Restructured documentation & grouped `hammer -h` help**: concise task-indexed `README.md` with dedicated guides in `docs/` (`flags.md`, `profiles-and-templates.md`, `workflows.md`, `json-schema.md`) and updated `skills/hammer/SKILL.md`.
+
 ## [v1.6.0] - 2026-12-06
 
 ### Added
