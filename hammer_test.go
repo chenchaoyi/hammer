@@ -108,8 +108,9 @@ func TestREADMEHeroLogoAtTop(t *testing.T) {
   <img src="assets/hammer-logo.svg" alt="hammer — HTTP load generator" height="88">
 </p>
 `
-	if !strings.HasPrefix(string(data), want) {
-		t.Fatalf("README.md does not start with logo hero:\n%s", string(data[:min(len(data), 120)]))
+	text := strings.ReplaceAll(string(data), "\r\n", "\n")
+	if !strings.HasPrefix(text, want) {
+		t.Fatalf("README.md does not start with logo hero:\n%s", text[:min(len(text), 120)])
 	}
 }
 

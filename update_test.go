@@ -8,6 +8,7 @@ import (
 	"encoding/hex"
 	"os"
 	"path/filepath"
+	"runtime"
 	"testing"
 )
 
@@ -150,7 +151,7 @@ func TestExtractBinaryTarGz(t *testing.T) {
 	if string(got) != "#!binary\n" {
 		t.Errorf("extracted content = %q", got)
 	}
-	if fi, _ := os.Stat(out); fi.Mode().Perm()&0o111 == 0 {
+	if fi, _ := os.Stat(out); runtime.GOOS != "windows" && fi.Mode().Perm()&0o111 == 0 {
 		t.Error("extracted binary is not executable")
 	}
 }
@@ -206,7 +207,7 @@ func TestReplaceExecutable(t *testing.T) {
 	if string(got) != "new" {
 		t.Errorf("after replace, exe = %q; want %q", got, "new")
 	}
-	if fi, _ := os.Stat(exe); fi.Mode().Perm()&0o111 == 0 {
+	if fi, _ := os.Stat(exe); runtime.GOOS != "windows" && fi.Mode().Perm()&0o111 == 0 {
 		t.Error("replaced binary lost its executable bit")
 	}
 }
