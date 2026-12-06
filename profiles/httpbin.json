@@ -1,12 +1,14 @@
-{
-  "Weight": 40,
-  "URL":"https://httpbin.org/get",
-  "Method":"GET",
-  "Body":""
-}
-{
-  "Weight": 20,
-  "URL":"https://httpbin.org/post",
-  "Method":"POST",
-  "Body":"{\"test\":\"hammer\"}"
-}
+[
+  {
+    "Weight": 40,
+    "Method": "GET",
+    "URL": "https://httpbin.org/get"
+  },
+  {
+    "Weight": 20,
+    "Method": "POST",
+    "URL": "https://httpbin.org/post",
+    "Type": "REST",
+    "Body": "{\"test\":\"hammer\"}"
+  }
+]

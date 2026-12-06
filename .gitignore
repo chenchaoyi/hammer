@@ -27,3 +27,9 @@ _testmain.go
 
 # GoReleaser build output
 /dist/
+
+# Local AI agent settings/state (keep shared standards like AGENTS.md and skills/ tracked)
+.claude/
+.codex/
+.cursor/
+.windsurf/

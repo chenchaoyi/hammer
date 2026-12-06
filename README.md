@@ -9,21 +9,25 @@
 Lightweight, single-binary HTTP(S) load generator written in Go — built to be
 driven by humans **and AI agents** alike.
 
+- [Install](#install) · [Quick start](#quick-start) · [For agents](#for-agents) · [Flags](#flags) · [Profile format](#profile-format) · [JSON report](#json-report-output) · [Behavior notes](#behavior-notes) · [Development](#development)
+
 **Why it's agent-friendly**
 
 - **Zero-config one-shot mode**: `hammer -url https://api/health -rps 50 -duration 10s` — no profile file to author first
 - **Machine-readable output**: `-output json` writes the full report to **stdout** (logs stay on stderr), so it pipes straight into `jq`
-- **SLO assertions + meaningful exit codes**: `-max-error-rate`, `-max-p95`, `-max-p99` turn a load test into a pass/fail check an agent can branch on (exit `1` = SLO violated)
+- **SLO assertions + meaningful exit codes**: `-max-error-rate`, `-max-p50`, `-max-p95`, `-max-p99` turn a load test into a pass/fail check an agent can branch on (exit `1` = SLO violated)
 - **Reads a profile from stdin**: `… | hammer -profile -` — generate traffic mixes on the fly without temp files
 - **Quiet by default for automation**: `-quiet` silences the live monitor; the live HTTP `/stats` port is **opt-in** (no surprise port binds in CI/sandboxes)
+- **Open Agent Skill & `AGENTS.md`**: ships with [skills/hammer/SKILL.md](skills/hammer/SKILL.md) and [AGENTS.md](AGENTS.md) so any agent (Codex, Antigravity, Cursor, Copilot, OpenCode, Claude, …) can use or contribute to `hammer` out of the box
 - **Self-describing**: `hammer -h` documents every flag, the exit codes, and copy-pasteable examples
 
 **Core engine**
 
-- **Constant-rate**: drives a configurable RPS using a tick loop
+- **Constant-rate with optional concurrency cap**: drives a configurable RPS (`-rps`) with optional `-max-concurrency` protection
 - **Weighted traffic mix**: define multiple endpoints with relative weights in a JSON file
-- **Per-call headers**: set `Authorization`, API keys, tracing headers, … per call
-- **URL / body templating**: `{{ uuid }}`, `{{ randInt 1000000 }}`, `{{ pickOne "us" "eu" }}` to avoid cache-hit skew
+- **Per-call headers & `Host` override**: set `Authorization`, API keys, `Host` (for virtual hosts behind an IP/ingress), and templated tracing headers per call
+- **URL / body / header templating**: `{{ uuid }}`, `{{ randInt 1000000 }}`, `{{ pickOne "us" "eu" }}` to avoid cache-hit skew
+- **HTTP/2 & redirect control**: negotiates HTTP/2 over TLS by default; opt out of 3xx redirect following with `-no-redirect`
 - **Live monitor**: per-second `SendPS / ReceivePS / AvgRT / Pending / Err% / Slow%` log line
 - **Final report**: latency percentiles + per–status-code histogram + network-error categories
 - **Structured JSON report**: to stdout (`-output json`) or a file (`-json-out`) for CI / baseline diffing
@@ -34,11 +38,11 @@ driven by humans **and AI agents** alike.
 
 ## Install
 
-### Homebrew (macOS)
+### Homebrew (macOS & Linux)
 
 ```shell
 brew install chenchaoyi/tap/hammer
-hammer -version
+hammer version
 ```
 
 Or tap once and install by name:
@@ -48,8 +52,8 @@ brew tap chenchaoyi/tap
 brew install hammer
 ```
 
-Upgrade with `brew upgrade hammer`. (Homebrew casks are macOS-only; on Linux use
-the install script below or `hammer update`.)
+Upgrade with `brew upgrade hammer`. (If you don't use Homebrew on Linux, use the
+install script below, and upgrade later with `hammer update`.)
 
 ### Install script (recommended)
 
@@ -137,34 +141,38 @@ GOOS=linux GOARCH=amd64 CGO_ENABLED=0 go build -o hammer.linux .
 Once installed, hammer can update itself in place:
 
 ```shell
-hammer update            # download the latest release and replace this binary
-hammer update -check     # only report whether a newer version is available
-hammer update -version v1.2.0   # install a specific release
-hammer update -y         # skip the confirmation prompt (for scripts/CI)
+hammer update                   # download the latest release and replace this binary
+hammer update -check            # only report whether a newer version is available
+hammer update -check -json      # machine-readable update status on stdout
+hammer update -version v1.4.0   # install a specific release
+hammer update -y                # skip the confirmation prompt (for scripts/CI)
 ```
 
-`update` resolves the target release from the GitHub API, downloads the archive
-for your platform, verifies it against `SHA256SUMS`, and atomically swaps the
-running binary. It honors the same mirror controls as the installer — pass
+`update` resolves the target release from the GitHub API (honoring `GITHUB_TOKEN`
+or `GH_TOKEN` if set to avoid anonymous rate limits), downloads the archive for
+your platform, validates archive and `SHA256SUMS` integrity before accepting a
+mirror response, verifies the SHA256 checksum, and atomically swaps the running
+binary. It honors the same mirror controls as the installer — pass
 `-mirror ghproxy` (or set `HAMMER_INSTALL_MIRROR`) when GitHub is unreachable,
-and `HAMMER_REPO` to update from a fork. If the binary lives in a directory you
-can't write to (e.g. `/usr/local/bin`), re-run with `sudo`.
+and `HAMMER_REPO` to update from a fork. If hammer was installed via Homebrew,
+prefer `brew upgrade hammer`; if the binary lives in a directory you can't write
+to (e.g. `/usr/local/bin`), re-run with `sudo`.
 
 ### Self-test
 
 Verify a freshly installed binary works end-to-end with no external target:
 
 ```shell
-hammer selftest          # human-readable PASS/FAIL list
-hammer selftest -json    # machine-readable results for CI/agents
+hammer selftest                # human-readable PASS/FAIL list
+hammer selftest -output json   # machine-readable results for CI/agents (-json alias also works)
 ```
 
 `selftest` spins up an in-process HTTP server and drives the **real** load
 engine against it, asserting request accounting, status-code classification,
-the `-ok` override, SLO threshold evaluation, header/Content-Type propagation,
-and profile parsing all behave. It exits `0` when every check passes and `1`
-otherwise — a quick smoke test for an agent to confirm the tool is healthy
-before relying on it.
+the `-ok` override, SLO threshold evaluation, header/Content-Type/`Host`
+propagation, template expansion, and profile parsing all behave. It exits `0`
+when every check passes and `1` otherwise — a quick smoke test for an agent to
+confirm the tool is healthy before relying on it.
 
 ## Quick start
 
@@ -284,26 +292,28 @@ the SLO flags.
 |------------------|---------|------------------------------------------------------------------------|
 | `-method`        | `GET`   | HTTP method for `-url` mode                                            |
 | `-body`          | `""`    | Request body for `-url` mode (templating supported)                   |
-| `-content-type`  | `""`    | Content-Type for `-url` mode: `REST`, `WWW`, or a raw value           |
-| `-header`        | _(none)_| Header as `'Key: Value'`; repeatable                                  |
+| `-content-type`  | `""`    | Content-Type for `-url` mode: `REST`, `WWW`, or a raw value (applied for POST/PUT/PATCH or when a body is set) |
+| `-header`        | _(none)_| Header as `'Key: Value'`; repeatable (templating & `Host` supported)   |
 
 ### Load & reporting
 
-| Flag           | Default | Description                                                              |
-|----------------|---------|--------------------------------------------------------------------------|
-| `-rps`         | `100`   | Target requests per second                                               |
-| `-duration`    | `0`     | Total run time (e.g. `30s`, `5m`); `0` runs until `Ctrl+C`               |
-| `-timeout`     | `30s`   | Per-request HTTP timeout                                                 |
-| `-slow`        | `1s`    | Log + count responses slower than this threshold                         |
-| `-output`      | `text`  | Final report format: `text` (human) or `json` (machine-readable, to stdout) |
-| `-quiet`       | `false` | Suppress the per-second progress monitor and info logs                   |
-| `-json-out`    | `""`    | Also write the structured JSON report to this file path                  |
-| `-ok`          | `""`    | Extra status codes treated as success (e.g. `-ok "404,409"`). 2xx and 3xx are always OK. |
-| `-stats-addr`  | `""`    | Address for the live `/stats` HTTP endpoint; empty (default) disables it  |
-| `-proxy`       | `""`    | HTTP proxy URL, e.g. `http://127.0.0.1:8888`                             |
-| `-insecure`    | `false` | Skip TLS certificate verification                                        |
-| `-debug`       | `false` | Verbose request/response logging (one log line per request)              |
-| `-version`     | `false` | Print version (set via `-ldflags="-X main.version=..."`) and exit           |
+| Flag               | Default | Description                                                              |
+|--------------------|---------|--------------------------------------------------------------------------|
+| `-rps`             | `100`   | Target requests per second                                               |
+| `-duration`        | `0`     | Total run time (e.g. `30s`, `5m`); `0` runs until `Ctrl+C`               |
+| `-timeout`         | `30s`   | Per-request HTTP timeout                                                 |
+| `-slow`            | `1s`    | Log + count responses slower than this threshold                         |
+| `-max-concurrency` | `0`     | Cap in-flight requests; `0` means unlimited                              |
+| `-no-redirect`     | `false` | Do not follow HTTP 3xx redirects (report 3xx responses directly)         |
+| `-output`          | `text`  | Final report format: `text` (human) or `json` (machine-readable, to stdout) |
+| `-quiet`           | `false` | Suppress the per-second progress monitor and info logs                   |
+| `-json-out`        | `""`    | Also write the structured JSON report to this file path                  |
+| `-ok`              | `""`    | Extra status codes treated as success (e.g. `-ok "404,409"`). 2xx and 3xx are always OK. |
+| `-stats-addr`      | `""`    | Address for the live `/stats` HTTP endpoint; empty (default) disables it |
+| `-proxy`           | `""`    | HTTP proxy URL, e.g. `http://127.0.0.1:8888`                             |
+| `-insecure`        | `false` | Skip TLS certificate verification                                        |
+| `-debug`           | `false` | Verbose request/response logging (one log line per request)              |
+| `-version`         | `false` | Print version (`hammer version` subcommand also supported) and exit      |
 
 ### SLO thresholds (drive the exit code)
 
@@ -368,9 +378,9 @@ to a file or generating them line by line:
 | `Type`    | no       | Content-Type hint for write methods (see below)                            |
 | `Headers` | no       | Map of HTTP headers sent with this call; overrides the `Type`-inferred Content-Type if specified |
 
-### URL / Body templating
+### URL / Body / Header templating
 
-`URL` and `Body` fields are run through Go's `text/template` package on every request, so you can inject random or per-request values to avoid hitting the same cache key every time.
+`URL`, `Body`, and `Headers` values are run through Go's `text/template` package on every request, so you can inject random or per-request values (like trace IDs or random keys) to avoid hitting the same cache key every time.
 
 ```json
 {
@@ -438,7 +448,7 @@ Shape:
   "duration_sec": 60.0,
   "target_rps": 100,
   "achieved_rps": 99.9,
-  "profile": "https://httpbin.org/get",
+  "profile": "profiles/httpbin.json",
   "sent": 6000, "received": 5994, "errors": 6, "canceled": 0, "slow": 0,
   "error_rate": 0.001,
   "slow_threshold_sec": 1,
@@ -484,7 +494,8 @@ Prefer to assert yourself? Pipe the JSON through `jq`:
 
 ## Behavior notes
 
-- **Success vs. error**: 2xx and 3xx responses are successes. Anything else (including 4xx, 5xx, and network failures) is an error. Use `-ok "404,409"` to whitelist additional status codes as success.
+- **Success vs. error**: 2xx and 3xx responses are successes. Anything else (including 4xx, 5xx, and network failures) is an error. Use `-ok "404,409"` to whitelist additional status codes as success. By default, Go's `http.Client` follows up to 10 redirects; pass `-no-redirect` to record 3xx responses directly.
+- **Latency SLOs with zero samples**: if a latency threshold (`-max-p50`, `-max-p95`, `-max-p99`) is set and zero requests succeeded, the check fails (`reason: "no successful samples"`) rather than passing with `0ms`.
 - **Terminal color**: live progress and text reports use ANSI color only when the relevant stream is an interactive TTY. `NO_COLOR`, `TERM=dumb`, pipes, redirects, `-output json`, and captured test output stay plain.
 - **Network-error categories** reported in the summary:
   - `timeout` – the per-request `-timeout` exceeded
@@ -518,31 +529,40 @@ go vet ./...
 
 ## Cutting a release
 
-The `.github/workflows/release.yml` workflow builds cross-platform binaries and uploads them to a GitHub release whenever a `v*` tag is pushed:
+Releases are built and published by [GoReleaser](.goreleaser.yaml) via [.github/workflows/release.yml](.github/workflows/release.yml) whenever an annotated `v*` tag is pushed:
 
 ```shell
-git tag -a v1.0.0 -m "v1.0.0"
-git push origin v1.0.0
+git tag -a v1.5.0 -m "v1.5.0"
+git push origin v1.5.0
 ```
 
-The workflow runs the test suite first, then builds for `linux/{amd64,arm64}`,
-`darwin/{amd64,arm64}`, and `windows/amd64`. Unix archives contain a binary
-named `hammer`; the Windows zip contains `hammer.exe`. The release also includes
-`install.sh` and `SHA256SUMS`, so the one-line curl installer works from the
-GitHub release page without reading files from the branch tip.
+The workflow runs `go test -race ./...`, then GoReleaser:
+
+1. Cross-compiles statically linked binaries for `linux/{amd64,arm64}`, `darwin/{amd64,arm64}`, and `windows/amd64`.
+2. Publishes archives (`hammer-<os>-<arch>.tar.gz` / `.zip`), `SHA256SUMS`, and `install.sh` to the GitHub Release.
+3. Regenerates and pushes `Casks/hammer.rb` to `chenchaoyi/homebrew-tap` (using the `HOMEBREW_TAP_TOKEN` secret).
+
+To dry-run the release build without publishing or tagging, trigger the `release` workflow manually via `workflow_dispatch` (which runs `goreleaser release --snapshot --clean --skip=publish` and uploads snapshot artifacts).
 
 ## Layout
 
 ```
-hammer.go              # CLI + load generator
+hammer.go              # CLI, load loop, metrics, SLO checks, reporting
 color.go               # TTY-gated ANSI color helpers
+selftest.go            # `hammer selftest` in-process smoke test
+update.go              # `hammer update` self-updater with mirror fallback
 install.sh             # GitHub release installer with mirror fallback
-profile/               # traffic-profile parser
-profiles/              # example profile files
+profile/               # traffic-profile parser and templating
+profiles/              # example traffic profile files
+skills/hammer/         # open-standard Agent Skill for driving hammer
 assets/                # README logo and brand assets
 cmd/testserver/        # tiny local HTTP target for development
+.goreleaser.yaml       # cross-platform release + Homebrew tap config
+AGENTS.md              # tool-agnostic coding agent instructions
+CONTRIBUTING.md        # contributor and release workflow guide
+CHANGELOG.md           # release history
 ```
 
 ## License
 
-Apache 2.0 — see [LICENSE](LICENSE).
+MIT — see [LICENSE](LICENSE).
