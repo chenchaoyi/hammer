@@ -167,6 +167,18 @@ Options:
 				captured.rawQuery(), captured.traceID(), captured.host(), captured.contentType()))
 	}
 
+	// 8. Per-call error/percentile tracking and {{ seq }} expansion work.
+	{
+		c := mustCounter(srv.URL+"/ok?seq={{ seq }}", nil)
+		fireN(c, 5)
+		r := c.buildJSONReport(time.Now().Add(-time.Second), time.Now(), 10, "selftest")
+		ok := len(r.PerCall) == 1 && r.PerCall[0].Count == 5 && r.PerCall[0].Errors == 0 &&
+			r.PerCall[0].P95Ms >= 0 && r.AchievedRPS > 0
+		check("per-call: latency percentiles + seq template", ok,
+			fmt.Sprintf("calls=%d count=%d errs=%d p95=%.2fms rps=%.2f",
+				len(r.PerCall), r.PerCall[0].Count, r.PerCall[0].Errors, r.PerCall[0].P95Ms, r.AchievedRPS))
+	}
+
 	return reportSelftest(os.Stdout, results, wantJSON)
 }
 

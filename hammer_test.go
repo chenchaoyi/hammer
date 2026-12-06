@@ -145,7 +145,7 @@ func TestReportPlainModeMatchesExistingBytes(t *testing.T) {
 === Summary ===
 Sent:     5
 Received: 3
-Errors:   2
+Errors:   2  (40.00%)
 Canceled: 1  (in-flight at shutdown)
 Slow:     1  (> 1s)
 
@@ -162,7 +162,7 @@ Latency (ms):  min=10.00  mean=20.00  p50=20.00  p90=20.00  p95=20.00  p99=20.00
 --- Per call ---
 API: GET https://example.test/ok
 Total Call: 2
-Avg RT: 0.0300s
+Avg RT: 0.0300s  (p50=25.00ms p95=25.00ms p99=25.00ms)
 +++++++
 
 === Checks ===
@@ -909,6 +909,104 @@ func TestNewCounter_enablesHTTP2(t *testing.T) {
 	}
 	if !tr.ForceAttemptHTTP2 {
 		t.Error("ForceAttemptHTTP2 = false; want true")
+	}
+}
+
+func TestHammer_defaultUserAgentAndOverride(t *testing.T) {
+	var gotUA string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gotUA = r.Header.Get("User-Agent")
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer srv.Close()
+
+	prof := loadOneCallProfile(t, srv.URL, "GET", "", "")
+	c := newTestCounter(t, prof, time.Second, time.Second)
+	c.hammer(context.Background())
+	if !strings.HasPrefix(gotUA, "hammer/") {
+		t.Errorf("default User-Agent = %q; want hammer/...", gotUA)
+	}
+
+	prof2, err := profile.SingleCall("GET", srv.URL, "", "", map[string]string{"User-Agent": "custom-agent/1.0"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	c2 := newTestCounter(t, prof2, time.Second, time.Second)
+	c2.hammer(context.Background())
+	if gotUA != "custom-agent/1.0" {
+		t.Errorf("overridden User-Agent = %q; want custom-agent/1.0", gotUA)
+	}
+}
+
+func TestCounter_errorSamplesCappedAndSorted(t *testing.T) {
+	prof := loadOneCallProfile(t, "http://example.test/", "GET", "", "")
+	c := newTestCounter(t, prof, time.Second, time.Second)
+
+	c.recordErrorSample(netErrConn, "dial tcp: connection refused")
+	c.recordErrorSample(netErrConn, "dial tcp: connection refused")
+	c.recordErrorSample(netErrTimeout, "context deadline exceeded")
+	for i := 0; i < 10; i++ {
+		c.recordErrorSample(netErrOther, "extra-"+string(rune('a'+i)))
+	}
+	samples := c.errorSamplesSnapshot()
+	if len(samples) != maxErrorSamples {
+		t.Fatalf("len(samples) = %d; want %d", len(samples), maxErrorSamples)
+	}
+	if samples[0].Category != "conn" || samples[0].Count != 2 {
+		t.Errorf("top error sample = %+v; want conn x2", samples[0])
+	}
+
+	var buf bytes.Buffer
+	withColorState(t, false, false)
+	c.report(&buf, nil)
+	if !strings.Contains(buf.String(), "Error samples:") || !strings.Contains(buf.String(), "[conn x2]") {
+		t.Errorf("report missing error samples:\n%s", buf.String())
+	}
+}
+
+func TestStatsHandler_textAndJSON(t *testing.T) {
+	c := populatedReportCounter(t)
+	h := statsHandler(c, func() time.Time { return time.Now().Add(-time.Second) }, 100, "test")
+
+	// Plain text default
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/stats", nil))
+	if !strings.Contains(rec.Body.String(), "Sent: 5") {
+		t.Errorf("plain /stats missing Sent: 5:\n%s", rec.Body.String())
+	}
+
+	// JSON via query param
+	recJSON := httptest.NewRecorder()
+	h.ServeHTTP(recJSON, httptest.NewRequest(http.MethodGet, "/stats?format=json", nil))
+	var rep JSONReport
+	if err := json.Unmarshal(recJSON.Body.Bytes(), &rep); err != nil {
+		t.Fatalf("/stats?format=json invalid JSON: %v\n%s", err, recJSON.Body.String())
+	}
+	if rep.Sent != 5 || rep.Received != 3 {
+		t.Errorf("unexpected JSON stats: sent=%d recv=%d", rep.Sent, rep.Received)
+	}
+}
+
+func TestResolveBody(t *testing.T) {
+	dir := t.TempDir()
+	f := filepath.Join(dir, "body.json")
+	if err := os.WriteFile(f, []byte(`{"ok":true}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := resolveBody("plain"); err != nil || got != "plain" {
+		t.Errorf("plain: got %q, %v", got, err)
+	}
+	if got, err := resolveBody("@" + f); err != nil || got != `{"ok":true}` {
+		t.Errorf("@file: got %q, %v", got, err)
+	}
+	if got, err := resolveBody("@@literal"); err != nil || got != "@literal" {
+		t.Errorf("@@escape: got %q, %v", got, err)
+	}
+	if _, err := resolveBody("@"); err == nil {
+		t.Error("expected error for bare @")
+	}
+	if _, err := resolveBody("@" + filepath.Join(dir, "nope.json")); err == nil {
+		t.Error("expected error for missing @file")
 	}
 }
 

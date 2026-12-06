@@ -10,6 +10,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
 )
 
@@ -169,6 +170,9 @@ func TestRun_validationErrors(t *testing.T) {
 		{"error rate over one", []string{"-url", "http://x", "-max-error-rate", "2"}},
 		{"error rate invalid negative", []string{"-url", "http://x", "-max-error-rate", "-0.5"}},
 		{"negative duration", []string{"-url", "http://x", "-duration", "-1s"}},
+		{"negative warmup", []string{"-url", "http://x", "-warmup", "-1s"}},
+		{"negative drain", []string{"-url", "http://x", "-drain", "-1s"}},
+		{"negative requests", []string{"-url", "http://x", "-requests", "-5"}},
 		{"zero timeout", []string{"-url", "http://x", "-timeout", "0s"}},
 		{"negative slow", []string{"-url", "http://x", "-slow", "-1s"}},
 		{"negative max-concurrency", []string{"-url", "http://x", "-max-concurrency", "-1"}},
@@ -246,5 +250,114 @@ func TestRun_positionalURLPrintsHint(t *testing.T) {
 	}
 	if !strings.Contains(stderr, "-url https://example.com") {
 		t.Errorf("stderr missing -url hint:\n%s", stderr)
+	}
+}
+
+func TestRun_requestsCountCompletesExactN(t *testing.T) {
+	var hits atomic.Int64
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		hits.Add(1)
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer srv.Close()
+
+	code, stdout, _ := runMain(t, "-url", srv.URL, "-rps", "500", "-n", "15", "-quiet", "-output", "json")
+	if code != exitOK {
+		t.Fatalf("exit = %d; want %d", code, exitOK)
+	}
+	var rep JSONReport
+	if err := json.Unmarshal([]byte(stdout), &rep); err != nil {
+		t.Fatalf("invalid JSON: %v", err)
+	}
+	if rep.Sent != 15 || rep.Received != 15 || rep.Canceled != 0 || hits.Load() != 15 {
+		t.Errorf("sent=%d recv=%d canceled=%d hits=%d; want 15, 15, 0, 15",
+			rep.Sent, rep.Received, rep.Canceled, hits.Load())
+	}
+}
+
+func TestRun_warmupExcludesWarmupRequestsFromMetrics(t *testing.T) {
+	var totalHits atomic.Int64
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		totalHits.Add(1)
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer srv.Close()
+
+	code, stdout, _ := runMain(t, "-url", srv.URL, "-rps", "200", "-warmup", "120ms", "-n", "10", "-quiet", "-output", "json")
+	if code != exitOK {
+		t.Fatalf("exit = %d; want %d", code, exitOK)
+	}
+	var rep JSONReport
+	if err := json.Unmarshal([]byte(stdout), &rep); err != nil {
+		t.Fatalf("invalid JSON: %v", err)
+	}
+	if rep.Sent != 10 || rep.Received != 10 {
+		t.Errorf("measured sent=%d recv=%d; want 10, 10", rep.Sent, rep.Received)
+	}
+	if totalHits.Load() <= 10 {
+		t.Errorf("server totalHits=%d; expected warmup requests > 0 in addition to 10 measured", totalHits.Load())
+	}
+}
+
+func TestRun_drainLetsInFlightFinish(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		// Slow enough to still be in-flight when duration ends, fast enough for drain.
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer srv.Close()
+
+	code, stdout, _ := runMain(t, "-url", srv.URL, "-rps", "50", "-duration", "150ms", "-drain", "1s", "-quiet", "-output", "json")
+	if code != exitOK {
+		t.Fatalf("exit = %d; want %d", code, exitOK)
+	}
+	var rep JSONReport
+	if err := json.Unmarshal([]byte(stdout), &rep); err != nil {
+		t.Fatalf("invalid JSON: %v", err)
+	}
+	if rep.Canceled != 0 {
+		t.Errorf("canceled=%d; want 0 with -drain", rep.Canceled)
+	}
+}
+
+func TestRun_dryRunSendsZeroRequests(t *testing.T) {
+	var hits atomic.Int64
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		hits.Add(1)
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer srv.Close()
+
+	bodyFile := filepath.Join(t.TempDir(), "payload.json")
+	if err := os.WriteFile(bodyFile, []byte(`{"id":"{{ seq }}"}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	code, stdout, _ := runMain(t, "-url", srv.URL+"/items/{{ seq }}", "-method", "POST",
+		"-body", "@"+bodyFile, "-content-type", "REST", "-dry-run", "-output", "json")
+	if code != exitOK {
+		t.Fatalf("exit = %d; want %d", code, exitOK)
+	}
+	if hits.Load() != 0 {
+		t.Errorf("dry-run hit server %d times; want 0", hits.Load())
+	}
+	var preview struct {
+		DryRun  bool           `json:"dry_run"`
+		Calls   int            `json:"calls"`
+		Samples []DryRunSample `json:"samples"`
+	}
+	if err := json.Unmarshal([]byte(stdout), &preview); err != nil {
+		t.Fatalf("dry-run JSON invalid: %v\n%s", err, stdout)
+	}
+	if !preview.DryRun || preview.Calls != 1 || len(preview.Samples) != 1 {
+		t.Fatalf("unexpected preview: %+v", preview)
+	}
+	if strings.Contains(preview.Samples[0].URL, "{{") || strings.Contains(preview.Samples[0].Body, "{{") {
+		t.Errorf("templates not expanded in dry-run: %+v", preview.Samples[0])
+	}
+
+	// Text dry-run also succeeds.
+	code, textOut, _ := runMain(t, "-url", srv.URL, "-dry-run")
+	if code != exitOK || !strings.Contains(textOut, "=== Dry Run ===") {
+		t.Errorf("text dry-run failed: code=%d out=%s", code, textOut)
 	}
 }
