@@ -10,7 +10,7 @@
 #   install.sh                  (attached to the release)
 #
 # On a version tag push, .github/workflows/release.yml runs `goreleaser release`,
-# which also regenerates the Homebrew formula in chenchaoyi/homebrew-tap.
+# which also regenerates the Homebrew cask in chenchaoyi/homebrew-tap.
 version: 2
 
 project_name: hammer
@@ -39,7 +39,7 @@ builds:
     flags:
       - -trimpath
     ldflags:
-      - -s -w -X main.version={{ .Version }}
+      - -s -w -X main.version=v{{ .Version }}
 
 archives:
   - id: hammer
@@ -84,8 +84,7 @@ changelog:
       - "^ci:"
 
 # Homebrew distribution. GoReleaser deprecated `brews` (formulae) in favor of
-# `homebrew_casks`; casks are macOS-only, so macOS users get `brew install
-# hammer` while Linux users keep the curl installer above (no regression).
+# `homebrew_casks`, which generates a cask supporting macOS and Linux.
 homebrew_casks:
   - name: hammer
     binaries:
@@ -94,8 +93,9 @@ homebrew_casks:
       owner: chenchaoyi
       name: homebrew-tap
       branch: main
-      # Cross-repo push needs a PAT; the default GITHUB_TOKEN can't write to
-      # another repo. Set HOMEBREW_TAP_TOKEN in this repo's Actions secrets.
+      # Cross-repo push needs a token; the default GITHUB_TOKEN can't write to
+      # another repo. Use a fine-grained PAT scoped to chenchaoyi/homebrew-tap
+      # (Contents: Read & Write) stored as HOMEBREW_TAP_TOKEN.
       token: "{{ .Env.HOMEBREW_TAP_TOKEN }}"
     directory: Casks
     homepage: "https://github.com/chenchaoyi/hammer"
@@ -103,11 +103,11 @@ homebrew_casks:
     commit_author:
       name: chenchaoyi
       email: ccy.chenchaoyi@gmail.com
-    # The release binaries are unsigned; strip the quarantine bit so the CLI
-    # runs without a Gatekeeper prompt after `brew install`.
+    # The release binaries are unsigned; strip the quarantine bit on macOS so
+    # the CLI runs without a Gatekeeper prompt after `brew install`.
     hooks:
       post:
-        install: |
-          if OS.mac?
-            system_command "/usr/bin/xattr", args: ["-dr", "com.apple.quarantine", "#{staged_path}/hammer"]
+        install_steps: |
+          on_macos do
+            run "/usr/bin/xattr", args: ["-dr", "com.apple.quarantine", "{{ .StagedPath }}/hammer"]
           end

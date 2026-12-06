@@ -238,9 +238,17 @@ if [ ! -f "$bin" ]; then
 	exit 1
 fi
 
-mkdir -p "$install_dir"
-cp "$bin" "$install_dir/hammer"
-chmod 0755 "$install_dir/hammer"
+mkdir -p "$install_dir" 2>/dev/null || {
+	echo "hammer installer: cannot create $install_dir (try setting HAMMER_INSTALL_DIR or re-running with sudo)" >&2
+	exit 1
+}
+staged="$install_dir/.hammer-install.$$"
+if ! cp "$bin" "$staged" 2>/dev/null; then
+	echo "hammer installer: $install_dir is not writable (try setting HAMMER_INSTALL_DIR=\"\$HOME/.local/bin\" or re-running with sudo)" >&2
+	exit 1
+fi
+chmod 0755 "$staged"
+mv -f "$staged" "$install_dir/hammer"
 
 echo "hammer installed to $install_dir/hammer"
 case ":$PATH:" in

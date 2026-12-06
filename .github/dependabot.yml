@@ -10,7 +10,7 @@ updates:
     commit-message:
       prefix: deps
 
-  # Keep GitHub Actions versions (setup-go, action-gh-release, …) current.
+  # Keep GitHub Actions versions (checkout, setup-go, goreleaser-action, …) current.
   - package-ecosystem: github-actions
     directory: /
     schedule:

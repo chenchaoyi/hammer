@@ -29,11 +29,11 @@ jobs:
     name: Build and release binaries
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@v7
         with:
           fetch-depth: 0 # GoReleaser needs full history for the changelog
 
-      - uses: actions/setup-go@v6
+      - uses: actions/setup-go@v7
         with:
           go-version-file: go.mod
           check-latest: true
@@ -50,8 +50,9 @@ jobs:
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           # Pushes the regenerated cask to chenchaoyi/homebrew-tap. The default
-          # GITHUB_TOKEN can't write to another repo, so this must be a PAT
-          # (classic, `repo` scope) stored as the HOMEBREW_TAP_TOKEN secret.
+          # GITHUB_TOKEN can't write to another repo, so this must be a
+          # fine-grained PAT scoped to chenchaoyi/homebrew-tap (Contents:
+          # Read & Write) stored as the HOMEBREW_TAP_TOKEN secret.
           HOMEBREW_TAP_TOKEN: ${{ secrets.HOMEBREW_TAP_TOKEN }}
 
       - name: GoReleaser (snapshot dry-run on dispatch)
@@ -65,7 +66,7 @@ jobs:
 
       - name: Upload snapshot artifacts (dispatch only)
         if: github.event_name == 'workflow_dispatch'
-        uses: actions/upload-artifact@v6
+        uses: actions/upload-artifact@v7
         with:
           name: hammer-snapshot
           path: |

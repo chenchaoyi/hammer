@@ -14,7 +14,15 @@ import (
 	"testing"
 )
 
+func skipInstallScriptOnWindows(t *testing.T) {
+	t.Helper()
+	if runtime.GOOS == "windows" {
+		t.Skip("install.sh targets POSIX Unix shells")
+	}
+}
+
 func TestInstallScriptInstallsReleaseBinaryAsHammer(t *testing.T) {
+	skipInstallScriptOnWindows(t)
 	releaseDir := t.TempDir()
 	installDir := filepath.Join(t.TempDir(), "bin")
 	if err := os.MkdirAll(installDir, 0o755); err != nil {
@@ -64,6 +72,7 @@ func TestInstallScriptInstallsReleaseBinaryAsHammer(t *testing.T) {
 }
 
 func TestInstallScriptFallsBackWhenGitHubDownloadFails(t *testing.T) {
+	skipInstallScriptOnWindows(t)
 	releaseDir, installDir, curlDir, logPath := setupFakeReleaseWithCurl(t)
 
 	cmd := exec.Command("sh", "./install.sh")
@@ -97,6 +106,7 @@ func TestInstallScriptFallsBackWhenGitHubDownloadFails(t *testing.T) {
 }
 
 func TestInstallScriptGithubMirrorModeDoesNotTryFallback(t *testing.T) {
+	skipInstallScriptOnWindows(t)
 	releaseDir, installDir, curlDir, logPath := setupFakeReleaseWithCurl(t)
 
 	cmd := exec.Command("sh", "./install.sh")
@@ -125,6 +135,7 @@ func TestInstallScriptGithubMirrorModeDoesNotTryFallback(t *testing.T) {
 }
 
 func TestInstallScriptGhproxyModeSkipsDirectGitHub(t *testing.T) {
+	skipInstallScriptOnWindows(t)
 	releaseDir, installDir, curlDir, logPath := setupFakeReleaseWithCurl(t)
 
 	cmd := exec.Command("sh", "./install.sh")

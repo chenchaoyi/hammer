@@ -10,12 +10,16 @@ permissions:
 
 jobs:
   test:
-    name: vet / test / build
-    runs-on: ubuntu-latest
+    name: test (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@v7
 
-      - uses: actions/setup-go@v6
+      - uses: actions/setup-go@v7
         with:
           go-version-file: go.mod
           check-latest: true
@@ -26,5 +30,39 @@ jobs:
       - name: go test (race + cover)
         run: go test -race -count=1 -cover ./...
 
-      - name: go build
-        run: go build ./...
+      - name: go build & selftest smoke
+        shell: bash
+        run: |
+          ext=""
+          if [ "${RUNNER_OS}" = "Windows" ]; then ext=".exe"; fi
+          go build -o "hammer${ext}" .
+          "./hammer${ext}" selftest -output json
+
+  lint:
+    name: format / shellcheck / goreleaser
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: go.mod
+          check-latest: true
+
+      - name: gofmt check
+        run: |
+          unformatted="$(gofmt -l .)"
+          if [ -n "$unformatted" ]; then
+            echo "Files need gofmt:"
+            echo "$unformatted"
+            exit 1
+          fi
+
+      - name: shellcheck install.sh
+        run: shellcheck install.sh
+
+      - name: validate .goreleaser.yaml
+        uses: goreleaser/goreleaser-action@v7
+        with:
+          version: '~> v2'
+          args: check
