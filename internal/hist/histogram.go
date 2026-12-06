@@ -2,35 +2,46 @@
 //
 // For runs up to exactLimit samples it stores exact float64 millisecond values
 // so unit tests and short benchmarks produce exact nearest-rank percentiles.
-// Once exactLimit is exceeded it transparently spills into a fixed-memory
-// logarithmic histogram (~24 KB, ~0.8% max relative error from 1µs to >1h),
-// keeping memory strictly O(1) for multi-million-request soak tests.
+// Once exactLimit is exceeded it transparently spills into a fixed-memory,
+// lock-free atomic logarithmic histogram (~36 KB, <1% max relative error from
+// 1µs to >19h), eliminating mutex contention and keeping memory strictly O(1)
+// for multi-million-request soak tests.
 package hist
 
 import (
 	"math"
 	"sort"
 	"sync"
+	"sync/atomic"
 )
 
 const (
-	exactLimit    = 16384
-	subBuckets    = 128 // 2^7 linear bins per power-of-2 octave (~0.78% max relative error)
-	subBucketBits = 7
-	maxOctaves    = 36 // covers 1ns..~68s in µs-scaled bins; with 1µs floor covers 1µs..~19h
-	totalBuckets  = maxOctaves * subBuckets
+	exactLimit   = 16384
+	subBuckets   = 128 // 2^7 linear bins per power-of-2 octave (~0.78% max relative error)
+	maxOctaves   = 36  // with 1µs floor covers 1µs..~19h
+	totalBuckets = maxOctaves * subBuckets
 )
 
+type bucketArray [totalBuckets]atomic.Uint64
+
 // Tracker records positive latency samples in milliseconds with O(1) bounded
-// memory at scale. It is safe for concurrent use.
+// memory and a lock-free atomic hot path at scale. Safe for concurrent use.
 type Tracker struct {
-	mu      sync.Mutex
-	exact   []float64
-	buckets []uint64 // allocated lazily only after exceeding exactLimit
-	count   int64
-	sum     float64
-	min     float64
-	max     float64
+	spilled atomic.Bool
+	buckets atomic.Pointer[bucketArray]
+
+	// Lock-free summary accumulators active once spilled == true.
+	count atomic.Int64
+	sumNs atomic.Int64
+	minNs atomic.Int64
+	maxNs atomic.Int64
+
+	// Exact mode state (used only while count <= exactLimit).
+	mu       sync.Mutex
+	exact    []float64
+	exactSum float64
+	exactMin float64
+	exactMax float64
 }
 
 // Snapshot is an immutable point-in-time view of recorded latencies.
@@ -63,36 +74,105 @@ func (t *Tracker) Record(ms float64) {
 	if ms < 0 {
 		ms = 0
 	}
-	t.mu.Lock()
-	defer t.mu.Unlock()
+	if t.spilled.Load() {
+		t.recordLockFree(ms)
+		return
+	}
 
-	if t.count == 0 {
-		t.min = ms
-		t.max = ms
+	t.mu.Lock()
+	if t.spilled.Load() {
+		t.mu.Unlock()
+		t.recordLockFree(ms)
+		return
+	}
+
+	if len(t.exact) == 0 {
+		t.exactMin = ms
+		t.exactMax = ms
 	} else {
-		if ms < t.min {
-			t.min = ms
+		if ms < t.exactMin {
+			t.exactMin = ms
 		}
-		if ms > t.max {
-			t.max = ms
+		if ms > t.exactMax {
+			t.exactMax = ms
 		}
 	}
-	t.count++
-	t.sum += ms
+	t.exactSum += ms
+	t.exact = append(t.exact, ms)
 
-	if t.buckets == nil {
-		if len(t.exact) < exactLimit {
-			t.exact = append(t.exact, ms)
+	if len(t.exact) >= exactLimit {
+		t.spillLocked()
+	}
+	t.mu.Unlock()
+}
+
+func (t *Tracker) spillLocked() {
+	b := new(bucketArray)
+	var sumNs int64
+	minNs := int64(math.MaxInt64)
+	var maxNs int64
+	for _, v := range t.exact {
+		b[bucketIndex(v)].Add(1)
+		ns := msToNs(v)
+		sumNs += ns
+		if ns < minNs {
+			minNs = ns
+		}
+		if ns > maxNs {
+			maxNs = ns
+		}
+	}
+	if len(t.exact) == 0 {
+		minNs = 0
+	}
+	t.count.Store(int64(len(t.exact)))
+	t.sumNs.Store(sumNs)
+	t.minNs.Store(minNs)
+	t.maxNs.Store(maxNs)
+	t.buckets.Store(b)
+	t.exact = nil
+	t.spilled.Store(true)
+}
+
+func (t *Tracker) recordLockFree(ms float64) {
+	b := t.buckets.Load()
+	b[bucketIndex(ms)].Add(1)
+	ns := msToNs(ms)
+	t.count.Add(1)
+	t.sumNs.Add(ns)
+	atomicMin(&t.minNs, ns)
+	atomicMax(&t.maxNs, ns)
+}
+
+func msToNs(ms float64) int64 {
+	if ms <= 0 {
+		return 0
+	}
+	return int64(math.Round(ms * 1e6))
+}
+
+func atomicMin(dst *atomic.Int64, v int64) {
+	for {
+		cur := dst.Load()
+		if v >= cur {
 			return
 		}
-		// Spill exact slice into fixed-size logarithmic histogram.
-		t.buckets = make([]uint64, totalBuckets)
-		for _, v := range t.exact {
-			t.buckets[bucketIndex(v)]++
+		if dst.CompareAndSwap(cur, v) {
+			return
 		}
-		t.exact = nil
 	}
-	t.buckets[bucketIndex(ms)]++
+}
+
+func atomicMax(dst *atomic.Int64, v int64) {
+	for {
+		cur := dst.Load()
+		if v <= cur {
+			return
+		}
+		if dst.CompareAndSwap(cur, v) {
+			return
+		}
+	}
 }
 
 // RecordAll adds multiple millisecond samples (used by tests).
@@ -104,52 +184,84 @@ func (t *Tracker) RecordAll(samples []float64) {
 
 // Count returns the total number of recorded samples.
 func (t *Tracker) Count() int64 {
+	if t.spilled.Load() {
+		return t.count.Load()
+	}
 	t.mu.Lock()
-	defer t.mu.Unlock()
-	return t.count
+	if t.spilled.Load() {
+		t.mu.Unlock()
+		return t.count.Load()
+	}
+	n := int64(len(t.exact))
+	t.mu.Unlock()
+	return n
 }
 
-// Snapshot computes summary percentiles and an optional 8-bin distribution.
+// Snapshot computes summary percentiles and an 8-bin distribution.
 func (t *Tracker) Snapshot() Snapshot {
+	if t.spilled.Load() {
+		return t.snapshotLockFree()
+	}
+
 	t.mu.Lock()
-	count := t.count
-	if count == 0 {
+	if t.spilled.Load() {
+		t.mu.Unlock()
+		return t.snapshotLockFree()
+	}
+	if len(t.exact) == 0 {
 		t.mu.Unlock()
 		return Snapshot{}
 	}
-	minV, maxV, sumV := t.min, t.max, t.sum
-	var exactCopy []float64
-	var bucketsCopy []uint64
-	if t.buckets == nil {
-		exactCopy = append([]float64(nil), t.exact...)
-	} else {
-		bucketsCopy = append([]uint64(nil), t.buckets...)
-	}
+	exactCopy := append([]float64(nil), t.exact...)
+	minV, maxV, sumV := t.exactMin, t.exactMax, t.exactSum
 	t.mu.Unlock()
 
-	snap := Snapshot{
+	sort.Float64s(exactCopy)
+	count := int64(len(exactCopy))
+	return Snapshot{
 		Count: count,
 		Min:   minV,
 		Mean:  sumV / float64(count),
+		P50:   ExactPercentile(exactCopy, 0.50),
+		P90:   ExactPercentile(exactCopy, 0.90),
+		P95:   ExactPercentile(exactCopy, 0.95),
+		P99:   ExactPercentile(exactCopy, 0.99),
 		Max:   maxV,
+		Bins:  buildBinsFromExact(exactCopy, minV, maxV, 8),
 	}
+}
 
-	if exactCopy != nil {
-		sort.Float64s(exactCopy)
-		snap.P50 = ExactPercentile(exactCopy, 0.50)
-		snap.P90 = ExactPercentile(exactCopy, 0.90)
-		snap.P95 = ExactPercentile(exactCopy, 0.95)
-		snap.P99 = ExactPercentile(exactCopy, 0.99)
-		snap.Bins = buildBinsFromExact(exactCopy, minV, maxV, 8)
-		return snap
+func (t *Tracker) snapshotLockFree() Snapshot {
+	count := t.count.Load()
+	if count == 0 {
+		return Snapshot{}
 	}
+	b := t.buckets.Load()
+	bucketsCopy := make([]uint64, totalBuckets)
+	var sumCount int64
+	for i := range bucketsCopy {
+		c := b[i].Load()
+		bucketsCopy[i] = c
+		sumCount += int64(c)
+	}
+	if sumCount > 0 {
+		count = sumCount
+	}
+	minV := float64(t.minNs.Load()) / 1e6
+	maxV := float64(t.maxNs.Load()) / 1e6
+	meanV := float64(t.sumNs.Load()) / float64(count) / 1e6
 
-	snap.P50 = histPercentile(bucketsCopy, count, 0.50, minV, maxV)
-	snap.P90 = histPercentile(bucketsCopy, count, 0.90, minV, maxV)
-	snap.P95 = histPercentile(bucketsCopy, count, 0.95, minV, maxV)
-	snap.P99 = histPercentile(bucketsCopy, count, 0.99, minV, maxV)
-	snap.Bins = buildBinsFromBuckets(bucketsCopy, minV, maxV, 8)
-	return snap
+	return Snapshot{
+		Count: count,
+		Min:   minV,
+		Mean:  meanV,
+		P50:   histPercentile(bucketsCopy, count, 0.50, minV, maxV),
+		P90:   histPercentile(bucketsCopy, count, 0.90, minV, maxV),
+		P95:   histPercentile(bucketsCopy, count, 0.95, minV, maxV),
+		P99:   histPercentile(bucketsCopy, count, 0.99, minV, maxV),
+		Max:   maxV,
+		Bins:  buildBinsFromBuckets(bucketsCopy, minV, maxV, 8),
+	}
 }
 
 // ExactPercentile returns the q-th percentile (nearest-rank) from a sorted slice.
@@ -177,7 +289,6 @@ func bucketIndex(ms float64) int {
 	if us < subBuckets {
 		return int(us)
 	}
-	// Find highest set bit of us.
 	oct := 0
 	v := us
 	for v >= subBuckets*2 {
