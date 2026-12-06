@@ -1,0 +1,341 @@
+package main
+
+import (
+	"encoding/base64"
+	"encoding/json"
+	"flag"
+	"fmt"
+	"io"
+	"os"
+	"sort"
+	"strings"
+
+	"github.com/chenchaoyi/hammer/profile"
+)
+
+type parsedCurl struct {
+	Call     *profile.Call
+	Insecure bool
+}
+
+func runFromCurl(args []string) int {
+	fs := flag.NewFlagSet("from-curl", flag.ContinueOnError)
+	format := fs.String("format", "profile", "output format: profile (JSON array) or cmd (hammer CLI command)")
+	name := fs.String("name", "", "optional Call Name label for the generated profile")
+	weight := fs.Float64("weight", 1, "weight for the generated profile Call")
+
+	fs.Usage = func() {
+		fmt.Fprint(fs.Output(), `hammer from-curl — convert a curl command into a hammer profile or CLI command
+
+Reads a curl command from stdin (e.g. copied from browser DevTools or Postman)
+or from arguments after "--", and outputs a ready-to-use hammer profile JSON
+array (default) or an equivalent hammer CLI command.
+
+Usage:
+  pbpaste | hammer from-curl
+  hammer from-curl [-format profile|cmd] [-name label] -- curl -X POST https://...
+
+Examples:
+  echo "curl -X POST https://api.example.com/items -H 'Authorization: Bearer t' -d '{\"x\":1}'" | hammer from-curl
+  echo "curl https://api.example.com/health" | hammer from-curl -format cmd
+  pbpaste | hammer from-curl | hammer -profile - -rps 20 -duration 10s
+
+Options:
+`)
+		fs.PrintDefaults()
+	}
+
+	if err := fs.Parse(args); err != nil {
+		if err == flag.ErrHelp {
+			return exitOK
+		}
+		return exitUsage
+	}
+	if *weight <= 0 {
+		fmt.Fprintln(os.Stderr, "Error: -weight must be positive")
+		return exitUsage
+	}
+	switch *format {
+	case "profile", "cmd":
+	default:
+		fmt.Fprintf(os.Stderr, "Error: -format must be \"profile\" or \"cmd\", got %q\n", *format)
+		return exitUsage
+	}
+
+	var tokens []string
+	if fs.NArg() > 0 && !(fs.NArg() == 1 && fs.Arg(0) == "-") {
+		if fs.NArg() == 1 && strings.ContainsAny(fs.Arg(0), " \t\n") {
+			var err error
+			tokens, err = splitShellWords(fs.Arg(0))
+			if err != nil {
+				fmt.Fprintf(os.Stderr, "Error: parse curl command: %v\n", err)
+				return exitUsage
+			}
+		} else {
+			tokens = fs.Args()
+		}
+	} else {
+		raw, err := io.ReadAll(os.Stdin)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "Error: read stdin: %v\n", err)
+			return exitSetup
+		}
+		tokens, err = splitShellWords(string(raw))
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "Error: parse curl command: %v\n", err)
+			return exitUsage
+		}
+	}
+
+	parsed, err := parseCurlTokens(tokens)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "Error: %v\n", err)
+		return exitUsage
+	}
+	parsed.Call.Weight = float32(*weight)
+	if *name != "" {
+		parsed.Call.Name = *name
+	}
+
+	if *format == "cmd" {
+		fmt.Fprintln(os.Stdout, formatHammerCommand(parsed))
+		return exitOK
+	}
+
+	enc := json.NewEncoder(os.Stdout)
+	enc.SetIndent("", "  ")
+	if err := enc.Encode([]*profile.Call{parsed.Call}); err != nil {
+		fmt.Fprintf(os.Stderr, "Error: encode profile: %v\n", err)
+		return exitSetup
+	}
+	return exitOK
+}
+
+// splitShellWords splits a POSIX-style shell command string, handling single
+// quotes, double quotes, backslash escapes, and `\<newline>` continuations.
+func splitShellWords(s string) ([]string, error) {
+	// Normalize line continuations first.
+	s = strings.ReplaceAll(s, "\\\r\n", " ")
+	s = strings.ReplaceAll(s, "\\\n", " ")
+
+	var words []string
+	var cur strings.Builder
+	inToken := false
+	inSingle := false
+	inDouble := false
+
+	for i := 0; i < len(s); i++ {
+		ch := s[i]
+		switch {
+		case inSingle:
+			if ch == '\'' {
+				inSingle = false
+			} else {
+				cur.WriteByte(ch)
+			}
+		case inDouble:
+			if ch == '"' {
+				inDouble = false
+			} else if ch == '\\' && i+1 < len(s) {
+				next := s[i+1]
+				if next == '"' || next == '\\' || next == '$' || next == '`' {
+					cur.WriteByte(next)
+					i++
+				} else {
+					cur.WriteByte(ch)
+				}
+			} else {
+				cur.WriteByte(ch)
+			}
+		default:
+			switch ch {
+			case ' ', '\t', '\n', '\r':
+				if inToken {
+					words = append(words, cur.String())
+					cur.Reset()
+					inToken = false
+				}
+			case '\'':
+				inSingle = true
+				inToken = true
+			case '"':
+				inDouble = true
+				inToken = true
+			case '\\':
+				if i+1 < len(s) {
+					i++
+					cur.WriteByte(s[i])
+					inToken = true
+				}
+			default:
+				cur.WriteByte(ch)
+				inToken = true
+			}
+		}
+	}
+	if inSingle || inDouble {
+		return nil, fmt.Errorf("unterminated quote in curl command")
+	}
+	if inToken {
+		words = append(words, cur.String())
+	}
+	return words, nil
+}
+
+func parseCurlTokens(tokens []string) (*parsedCurl, error) {
+	if len(tokens) == 0 {
+		return nil, fmt.Errorf("empty curl command")
+	}
+	if tokens[0] == "curl" {
+		tokens = tokens[1:]
+	}
+	if len(tokens) == 0 {
+		return nil, fmt.Errorf("no URL found in curl command")
+	}
+
+	var (
+		method     string
+		targetURL  string
+		bodyParts  []string
+		headers    = map[string]string{}
+		insecure   bool
+		hasBodyOpt bool
+	)
+
+	nextVal := func(i *int, opt string) (string, error) {
+		if *i+1 >= len(tokens) {
+			return "", fmt.Errorf("curl option %s requires a value", opt)
+		}
+		*i++
+		return tokens[*i], nil
+	}
+
+	for i := 0; i < len(tokens); i++ {
+		tok := tokens[i]
+		switch {
+		case tok == "-X" || tok == "--request":
+			v, err := nextVal(&i, tok)
+			if err != nil {
+				return nil, err
+			}
+			method = strings.ToUpper(strings.TrimSpace(v))
+		case strings.HasPrefix(tok, "-X") && len(tok) > 2:
+			method = strings.ToUpper(strings.TrimSpace(tok[2:]))
+		case tok == "-H" || tok == "--header":
+			v, err := nextVal(&i, tok)
+			if err != nil {
+				return nil, err
+			}
+			if k, val, ok := strings.Cut(v, ":"); ok {
+				k = strings.TrimSpace(k)
+				if k != "" {
+					headers[k] = strings.TrimSpace(val)
+				}
+			}
+		case tok == "-d" || tok == "--data" || tok == "--data-raw" || tok == "--data-binary" || tok == "--data-ascii" || tok == "--data-urlencode":
+			v, err := nextVal(&i, tok)
+			if err != nil {
+				return nil, err
+			}
+			bodyParts = append(bodyParts, v)
+			hasBodyOpt = true
+		case tok == "--url":
+			v, err := nextVal(&i, tok)
+			if err != nil {
+				return nil, err
+			}
+			targetURL = v
+		case tok == "-u" || tok == "--user":
+			v, err := nextVal(&i, tok)
+			if err != nil {
+				return nil, err
+			}
+			headers["Authorization"] = "Basic " + base64.StdEncoding.EncodeToString([]byte(v))
+		case tok == "-A" || tok == "--user-agent":
+			v, err := nextVal(&i, tok)
+			if err != nil {
+				return nil, err
+			}
+			headers["User-Agent"] = v
+		case tok == "-b" || tok == "--cookie":
+			v, err := nextVal(&i, tok)
+			if err != nil {
+				return nil, err
+			}
+			headers["Cookie"] = v
+		case tok == "-e" || tok == "--referer":
+			v, err := nextVal(&i, tok)
+			if err != nil {
+				return nil, err
+			}
+			headers["Referer"] = v
+		case tok == "-k" || tok == "--insecure":
+			insecure = true
+		case tok == "-I" || tok == "--head":
+			method = "HEAD"
+		case tok == "-G" || tok == "--get":
+			method = "GET"
+		case tok == "--compressed" || tok == "-s" || tok == "--silent" || tok == "-S" || tok == "--show-error" ||
+			tok == "-L" || tok == "--location" || tok == "-i" || tok == "--include" || tok == "-v" || tok == "--verbose":
+			// Common harmless curl flags; ignore cleanly.
+		case strings.HasPrefix(tok, "-"):
+			// Unknown curl option: skip flag (and skip following arg if it doesn't look like a URL or flag and takes a value for known curl flags).
+			if tok == "-o" || tok == "--output" || tok == "-m" || tok == "--max-time" || tok == "--connect-timeout" || tok == "-x" || tok == "--proxy" {
+				_, _ = nextVal(&i, tok)
+			}
+		default:
+			if targetURL == "" {
+				targetURL = tok
+			}
+		}
+	}
+
+	if targetURL == "" {
+		return nil, fmt.Errorf("no URL found in curl command")
+	}
+	if method == "" {
+		if hasBodyOpt {
+			method = "POST"
+		} else {
+			method = "GET"
+		}
+	}
+
+	body := strings.Join(bodyParts, "&")
+	call := &profile.Call{
+		Weight: 1,
+		Method: method,
+		URL:    targetURL,
+		Body:   body,
+	}
+	if len(headers) > 0 {
+		call.Headers = headers
+	}
+	return &parsedCurl{Call: call, Insecure: insecure}, nil
+}
+
+func shellQuote(s string) string {
+	return "'" + strings.ReplaceAll(s, "'", "'\\''") + "'"
+}
+
+func formatHammerCommand(p *parsedCurl) string {
+	parts := []string{"hammer", "-url", shellQuote(p.Call.URL)}
+	if p.Call.Method != "" && p.Call.Method != "GET" {
+		parts = append(parts, "-method", p.Call.Method)
+	}
+	keys := make([]string, 0, len(p.Call.Headers))
+	for k := range p.Call.Headers {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	for _, k := range keys {
+		parts = append(parts, "-header", shellQuote(k+": "+p.Call.Headers[k]))
+	}
+	if p.Call.Body != "" {
+		parts = append(parts, "-body", shellQuote(p.Call.Body))
+	}
+	if p.Insecure {
+		parts = append(parts, "-insecure")
+	}
+	return strings.Join(parts, " ")
+}

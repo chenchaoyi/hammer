@@ -33,6 +33,7 @@ type ProbeStepResult struct {
 
 // ProbeReport is the structured output of `hammer probe`.
 type ProbeReport struct {
+	Mode        string            `json:"mode"`
 	Target      string            `json:"target"`
 	StartRPS    int               `json:"start_rps"`
 	StepRPS     int               `json:"step_rps"`
@@ -56,6 +57,8 @@ func runProbe(args []string) int {
 		startRPS       int
 		stepRPS        int
 		maxRPS         int
+		precision      int
+		adaptive       bool
 		stepDuration   time.Duration
 		warmup         time.Duration
 		drain          time.Duration
@@ -80,6 +83,7 @@ func runProbe(args []string) int {
 		maxP99         time.Duration
 	)
 	headers := &headerFlag{}
+	expectJSON := &kvFlag{}
 
 	fs := flag.NewFlagSet("probe", flag.ContinueOnError)
 	fs.StringVar(&profileFile, "profile", "", "path to a traffic profile JSON file, or \"-\" to read from stdin")
@@ -91,9 +95,12 @@ func runProbe(args []string) int {
 	fs.StringVar(&dataFile, "data", "", "CSV data file with header row for {{ data \"col\" }} templates")
 	fs.StringVar(&expectContains, "expect-body-contains", "", "fail request if response body does not contain this substring")
 	fs.StringVar(&expectNot, "expect-body-not-contains", "", "fail request if response body contains this substring")
+	fs.Var(expectJSON, "expect-json", "fail request unless JSON field matches 'path=value' (repeatable)")
 	fs.IntVar(&startRPS, "start-rps", 10, "initial RPS for the first probe step")
-	fs.IntVar(&stepRPS, "step-rps", 10, "RPS increment added on each step")
+	fs.IntVar(&stepRPS, "step-rps", 10, "RPS increment (linear mode) or default precision (adaptive mode)")
 	fs.IntVar(&maxRPS, "max-rps", 200, "maximum RPS ceiling to stop probing")
+	fs.BoolVar(&adaptive, "adaptive", false, "exponentially double RPS until failure, then binary-search the breaking point")
+	fs.IntVar(&precision, "precision", 0, "convergence RPS precision for -adaptive mode (defaults to -step-rps)")
 	fs.DurationVar(&stepDuration, "step-duration", 10*time.Second, "measurement duration per RPS step")
 	fs.DurationVar(&warmup, "warmup", 0, "optional warmup duration at start-rps before step 1")
 	fs.DurationVar(&drain, "drain", 2*time.Second, "graceful drain timeout at the end of each step")
@@ -158,9 +165,12 @@ Options:
 	}
 	wantJSON := asJSON || output == "json"
 
-	if startRPS <= 0 || stepRPS <= 0 || maxRPS < startRPS {
-		fmt.Fprintln(os.Stderr, "Error: require 0 < -start-rps <= -max-rps and -step-rps > 0")
+	if startRPS <= 0 || stepRPS <= 0 || maxRPS < startRPS || precision < 0 {
+		fmt.Fprintln(os.Stderr, "Error: require 0 < -start-rps <= -max-rps, -step-rps > 0, and -precision >= 0")
 		return exitUsage
+	}
+	if precision == 0 {
+		precision = stepRPS
 	}
 	if stepDuration <= 0 || warmup < 0 || drain < 0 || timeout <= 0 || maxConcurrency < 0 {
 		fmt.Fprintln(os.Stderr, "Error: -step-duration and -timeout must be positive; -warmup, -drain, -max-concurrency non-negative")
@@ -230,6 +240,7 @@ Options:
 			}
 		}
 		prof.ApplyDefaultAssertions(expectContains, expectNot)
+		prof.ApplyDefaultJSONAssertions(expectJSON.Map())
 		if dataPool != nil {
 			prof.SetDataPool(dataPool)
 		}
@@ -272,7 +283,12 @@ Options:
 		_ = runProbeStep(parentCtx, wc, startRPS, warmup, drain, maxConcurrency, false)
 	}
 
+	mode := "linear"
+	if adaptive {
+		mode = "adaptive"
+	}
 	rep := &ProbeReport{
+		Mode:     mode,
 		Target:   label,
 		StartRPS: startRPS,
 		StepRPS:  stepRPS,
@@ -280,9 +296,7 @@ Options:
 		StepSec:  stepDuration.Seconds(),
 	}
 
-	// For stdin profiles, reuse the already-loaded calls across steps;
-	// for file/URL mode, rebuild fresh call counters per step cleanly.
-	for curRPS := startRPS; curRPS <= maxRPS && parentCtx.Err() == nil; curRPS += stepRPS {
+	evalStep := func(curRPS int) (bool, error) {
 		stepProf := initialProf
 		if profileFile != "-" {
 			if p, _, perr := buildProfile(); perr == nil {
@@ -291,8 +305,7 @@ Options:
 		}
 		c, err := newCounterWithOptions(stepProf, timeout, slowThreshold, tOpts, false, extraOK)
 		if err != nil {
-			fmt.Fprintf(os.Stderr, "Error: init step: %v\n", err)
-			return exitSetup
+			return false, err
 		}
 		if noRedirect {
 			c.disableRedirects()
@@ -329,12 +342,67 @@ Options:
 			log.Printf("  -> achieved=%.1f rps  err=%.2f%%  p95=%.1fms  p99=%.1fms  %s",
 				step.AchievedRPS, step.ErrorRate*100, step.P95Ms, step.P99Ms, verdict)
 		}
+		return passed, nil
+	}
 
-		if passed {
-			rep.MaxSafeRPS = curRPS
-		} else {
-			rep.BreakingRPS = curRPS
-			break
+	if adaptive {
+		// Phase 1: exponential doubling until first failure or maxRPS.
+		low, high := 0, 0
+		for cur := startRPS; cur <= maxRPS && parentCtx.Err() == nil; {
+			passed, err := evalStep(cur)
+			if err != nil {
+				fmt.Fprintf(os.Stderr, "Error: init step: %v\n", err)
+				return exitSetup
+			}
+			if passed {
+				low = cur
+				rep.MaxSafeRPS = cur
+				if cur == maxRPS {
+					break
+				}
+				next := cur * 2
+				if next > maxRPS {
+					next = maxRPS
+				}
+				cur = next
+			} else {
+				high = cur
+				rep.BreakingRPS = cur
+				break
+			}
+		}
+		// Phase 2: binary search between last passing RPS (low) and first failing RPS (high).
+		for low > 0 && high-low > precision && parentCtx.Err() == nil {
+			mid := low + (high-low)/2
+			if mid <= low || mid >= high {
+				break
+			}
+			passed, err := evalStep(mid)
+			if err != nil {
+				fmt.Fprintf(os.Stderr, "Error: init step: %v\n", err)
+				return exitSetup
+			}
+			if passed {
+				low = mid
+				rep.MaxSafeRPS = mid
+			} else {
+				high = mid
+				rep.BreakingRPS = mid
+			}
+		}
+	} else {
+		for curRPS := startRPS; curRPS <= maxRPS && parentCtx.Err() == nil; curRPS += stepRPS {
+			passed, err := evalStep(curRPS)
+			if err != nil {
+				fmt.Fprintf(os.Stderr, "Error: init step: %v\n", err)
+				return exitSetup
+			}
+			if passed {
+				rep.MaxSafeRPS = curRPS
+			} else {
+				rep.BreakingRPS = curRPS
+				break
+			}
 		}
 	}
 
@@ -414,7 +482,7 @@ func runProbeStep(parentCtx context.Context, c *Counter, rps int, dur, drain tim
 
 func renderProbeText(w io.Writer, rep *ProbeReport) {
 	fmt.Fprintln(w)
-	fmt.Fprintln(w, po("=== Capacity Probe ===", cOrange, cBold))
+	fmt.Fprintf(w, "%s (%s)\n", po("=== Capacity Probe ===", cOrange, cBold), rep.Mode)
 	fmt.Fprintf(w, "%s %s\n\n", po("Target:", cDim), rep.Target)
 	fmt.Fprintf(w, "  %-10s %10s %10s %10s %10s %8s\n",
 		po("TargetRPS", cDim), po("Achieved", cDim), po("ErrRate", cDim),

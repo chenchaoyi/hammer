@@ -1124,6 +1124,55 @@ func TestRenderLatencyHistogram(t *testing.T) {
 	}
 }
 
+func TestCheckExpectJSONAndKVFlag(t *testing.T) {
+	body := `{"code": 0, "ok": true, "meta": null, "data": {"status": "ready", "items": [{"id": 42}]}}`
+	if err := checkExpectJSON(body, map[string]string{
+		"code":            "0",
+		"ok":              "true",
+		"meta":            "null",
+		"data.status":     "ready",
+		"data.items.0.id": "42",
+	}); err != nil {
+		t.Fatalf("valid expectations failed: %v", err)
+	}
+	if err := checkExpectJSON(body, map[string]string{"code": "1"}); err == nil {
+		t.Error("expected mismatch error for code=1")
+	}
+	if err := checkExpectJSON(body, map[string]string{"data.missing": "x"}); err == nil {
+		t.Error("expected missing field error")
+	}
+	if err := checkExpectJSON("not-json", map[string]string{"code": "0"}); err == nil {
+		t.Error("expected invalid JSON error")
+	}
+
+	kv := &kvFlag{}
+	if err := kv.Set("data.status=ready"); err != nil {
+		t.Fatalf("kvFlag.Set: %v", err)
+	}
+	if kv.Map()["data.status"] != "ready" {
+		t.Errorf("kvFlag.Map() = %v", kv.Map())
+	}
+	if err := (&kvFlag{}).Set("no-equals"); err == nil {
+		t.Error("expected error for missing '='")
+	}
+}
+
+func TestJSONSchemaFilesValid(t *testing.T) {
+	for _, p := range []string{"schemas/profile.schema.json", "schemas/report.schema.json"} {
+		data, err := os.ReadFile(p)
+		if err != nil {
+			t.Fatalf("read %s: %v", p, err)
+		}
+		var doc map[string]any
+		if err := json.Unmarshal(data, &doc); err != nil {
+			t.Fatalf("%s invalid JSON: %v", p, err)
+		}
+		if _, ok := doc["$schema"]; !ok {
+			t.Errorf("%s missing $schema key", p)
+		}
+	}
+}
+
 func TestBuildJSONReport_includesDerivedMetrics(t *testing.T) {
 	codes := []int{200, 200, 200, 500}
 	var idx atomic.Int64

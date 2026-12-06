@@ -49,6 +49,36 @@ func (h *headerFlag) List() []profile.HeaderKV {
 	return h.list
 }
 
+// kvFlag collects repeatable "key=value" flags (e.g. -expect-json 'code=0').
+type kvFlag struct {
+	vals map[string]string
+}
+
+func (k *kvFlag) String() string { return "" }
+
+func (k *kvFlag) Set(v string) error {
+	path, want, ok := strings.Cut(v, "=")
+	if !ok {
+		return fmt.Errorf("expected 'path=value' form, got %q", v)
+	}
+	path = strings.TrimSpace(path)
+	if path == "" {
+		return fmt.Errorf("empty JSON field path in %q", v)
+	}
+	if k.vals == nil {
+		k.vals = make(map[string]string)
+	}
+	k.vals[path] = want
+	return nil
+}
+
+func (k *kvFlag) Map() map[string]string {
+	if k == nil {
+		return nil
+	}
+	return k.vals
+}
+
 // resolveBody expands curl-style "@path" values by reading the body from disk.
 // A leading "@@" escapes a literal "@" prefix.
 func resolveBody(raw string) (string, error) {
@@ -114,6 +144,7 @@ Usage:
   hammer -profile FILE [options]                    # weighted mix from file (or "-" for stdin)
   hammer probe [options]                            # find max safe RPS within SLOs
   hammer compare [options] BASE.json CURR.json      # diff two JSON reports / gate regressions
+  hammer from-curl [-format profile|cmd]            # convert a curl command to hammer profile/CLI
   hammer selftest [-output json]                    # smoke-test binary (no external target)
   hammer update [options]                           # self-update to latest release
   hammer completion <bash|zsh|fish>                 # generate shell completions
@@ -154,6 +185,7 @@ Assertions & SLOs (drive exit code 1 on failure):
   -ok string                    Extra status codes treated as success (e.g. "404,409")
   -expect-body-contains string  Fail request if response body lacks this substring
   -expect-body-not-contains str Fail request if response body contains this substring
+  -expect-json 'path=value'     Fail request unless JSON field equals value (repeatable)
   -max-error-rate float         Fail if error rate > fraction [0,1] (-1 disables, default -1)
   -max-p50, -max-p95, -max-p99  Fail if latency percentile exceeds duration (e.g. 250ms)
 
@@ -189,6 +221,8 @@ func main() {
 			os.Exit(runCompare(os.Args[2:]))
 		case "probe":
 			os.Exit(runProbe(os.Args[2:]))
+		case "from-curl":
+			os.Exit(runFromCurl(os.Args[2:]))
 		case "completion":
 			os.Exit(runCompletion(os.Args[2:]))
 		case "version":
@@ -344,6 +378,7 @@ func run() int {
 		maxP99         time.Duration
 	)
 	headers := &headerFlag{}
+	expectJSON := &kvFlag{}
 
 	flag.Usage = usage
 	flag.IntVar(&rps, "rps", 100, "target requests per second")
@@ -356,6 +391,7 @@ func run() int {
 	flag.StringVar(&dataFile, "data", "", "CSV file with header row for {{ data \"col\" }} templates")
 	flag.StringVar(&expectContains, "expect-body-contains", "", "fail request if response body does not contain this substring")
 	flag.StringVar(&expectNot, "expect-body-not-contains", "", "fail request if response body contains this substring")
+	flag.Var(expectJSON, "expect-json", "fail request unless JSON field equals 'path=value' (repeatable)")
 	flag.DurationVar(&duration, "duration", 0, "total measurement duration to run; 0 means run until -requests or Ctrl+C")
 	flag.DurationVar(&warmup, "warmup", 0, "warmup duration before recording metrics and evaluating SLOs")
 	flag.DurationVar(&rampUp, "ramp-up", 0, "linearly ramp RPS up to -rps over this duration")
@@ -518,6 +554,7 @@ func run() int {
 		}
 	}
 	prof.ApplyDefaultAssertions(expectContains, expectNot)
+	prof.ApplyDefaultJSONAssertions(expectJSON.Map())
 	if dataFile != "" {
 		dp, derr := profile.LoadDataCSV(dataFile)
 		if derr != nil {

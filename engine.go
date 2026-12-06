@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/tls"
 	"crypto/x509"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -14,6 +15,7 @@ import (
 	"net/url"
 	"os"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -532,6 +534,19 @@ func (c *Counter) hammerRequest(ctx context.Context, record bool) {
 		c.recordErrorSample(netErrAssertion, msg)
 		return
 	}
+	if len(call.ExpectJSON) > 0 {
+		if jerr := checkExpectJSON(inspectedBody, call.ExpectJSON); jerr != nil {
+			msg := jerr.Error()
+			if c.debug {
+				log.Printf("assertion failed for %s %s: %s", method, u, msg)
+			}
+			c.errCount.Add(1)
+			c.netErrCounts[netErrAssertion].Add(1)
+			call.RecordError()
+			c.recordErrorSample(netErrAssertion, msg)
+			return
+		}
+	}
 
 	c.recvCount.Add(1)
 	c.totalTimeNs.Add(elapsed.Nanoseconds())
@@ -544,6 +559,77 @@ func (c *Counter) hammerRequest(ctx context.Context, record bool) {
 
 	call.Record(elapsed.Nanoseconds())
 	c.latency.Record(float64(elapsed) / float64(time.Millisecond))
+}
+
+// checkExpectJSON parses body as JSON (preserving exact numbers) and checks
+// every dot-separated field path (e.g. "code", "data.status", "items.0.id")
+// against its expected string value.
+func checkExpectJSON(body string, expectations map[string]string) error {
+	dec := json.NewDecoder(strings.NewReader(body))
+	dec.UseNumber()
+	var root any
+	if err := dec.Decode(&root); err != nil {
+		return fmt.Errorf("response body is not valid JSON: %v", err)
+	}
+	paths := make([]string, 0, len(expectations))
+	for p := range expectations {
+		paths = append(paths, p)
+	}
+	sort.Strings(paths)
+	for _, path := range paths {
+		want := expectations[path]
+		val, ok := lookupJSONPath(root, path)
+		if !ok {
+			return fmt.Errorf("json field %q not found", path)
+		}
+		got := formatJSONScalar(val)
+		if got != want {
+			return fmt.Errorf("json field %q: got %q, want %q", path, got, want)
+		}
+	}
+	return nil
+}
+
+func lookupJSONPath(root any, path string) (any, bool) {
+	cur := root
+	for _, seg := range strings.Split(path, ".") {
+		switch node := cur.(type) {
+		case map[string]any:
+			next, ok := node[seg]
+			if !ok {
+				return nil, false
+			}
+			cur = next
+		case []any:
+			idx, err := strconv.Atoi(seg)
+			if err != nil || idx < 0 || idx >= len(node) {
+				return nil, false
+			}
+			cur = node[idx]
+		default:
+			return nil, false
+		}
+	}
+	return cur, true
+}
+
+func formatJSONScalar(v any) string {
+	switch x := v.(type) {
+	case nil:
+		return "null"
+	case string:
+		return x
+	case json.Number:
+		return x.String()
+	case bool:
+		return strconv.FormatBool(x)
+	default:
+		b, err := json.Marshal(x)
+		if err != nil {
+			return fmt.Sprintf("%v", x)
+		}
+		return string(b)
+	}
 }
 
 func (c *Counter) tick() {

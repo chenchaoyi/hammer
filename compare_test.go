@@ -118,6 +118,37 @@ func TestRunCompare_passAndFailAndJSON(t *testing.T) {
 			t.Errorf("expected zero-sample reason in output:\n%s", out)
 		}
 	})
+
+	t.Run("per-call diff and markdown output", func(t *testing.T) {
+		bMulti := writeTempReport(t, "b_multi.json", &JSONReport{
+			AchievedRPS: 100,
+			LatencyMs:   LatencyReport{Samples: 100, P50: 10, P95: 30, P99: 50},
+			PerCall: []CallReport{
+				{Name: "list", Method: "GET", URL: "http://x/items", Count: 70, Errors: 0, P95Ms: 20, P99Ms: 35},
+				{Name: "create", Method: "POST", URL: "http://x/items", Count: 30, Errors: 1, P95Ms: 40, P99Ms: 60},
+			},
+		})
+		cMulti := writeTempReport(t, "c_multi.json", &JSONReport{
+			AchievedRPS: 95,
+			LatencyMs:   LatencyReport{Samples: 100, P50: 12, P95: 35, P99: 55},
+			PerCall: []CallReport{
+				{Name: "list", Method: "GET", URL: "http://x/items", Count: 70, Errors: 0, P95Ms: 22, P99Ms: 38},
+				{Name: "create", Method: "POST", URL: "http://x/items", Count: 28, Errors: 3, P95Ms: 52, P99Ms: 75},
+			},
+		})
+		var code int
+		md := captureStdout(t, func() {
+			code = runCompare([]string{"-output", "markdown", "-max-p99-regression", "20%", bMulti, cMulti})
+		})
+		if code != exitOK {
+			t.Fatalf("markdown exit=%d; want 0\n%s", code, md)
+		}
+		for _, want := range []string{"## hammer compare — PASS", "### Per Endpoint", "`list`", "`create`", "### Regression Checks"} {
+			if !strings.Contains(md, want) {
+				t.Errorf("markdown output missing %q:\n%s", want, md)
+			}
+		}
+	})
 }
 
 func TestRunCompare_errors(t *testing.T) {

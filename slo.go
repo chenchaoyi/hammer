@@ -84,10 +84,31 @@ type MetricDelta struct {
 	HasPctBase bool    `json:"has_pct_base"`
 }
 
+// CallDelta compares one endpoint between baseline and current reports.
+type CallDelta struct {
+	Key         string  `json:"key"`
+	Name        string  `json:"name,omitempty"`
+	Method      string  `json:"method"`
+	URL         string  `json:"url"`
+	BaseCount   int64   `json:"base_count"`
+	CurrCount   int64   `json:"curr_count"`
+	BaseErrors  int64   `json:"base_errors"`
+	CurrErrors  int64   `json:"curr_errors"`
+	BaseP95Ms   float64 `json:"base_p95_ms"`
+	CurrP95Ms   float64 `json:"curr_p95_ms"`
+	P95DeltaPct float64 `json:"p95_delta_pct,omitempty"`
+	HasP95Pct   bool    `json:"has_p95_pct"`
+	BaseP99Ms   float64 `json:"base_p99_ms"`
+	CurrP99Ms   float64 `json:"curr_p99_ms"`
+	P99DeltaPct float64 `json:"p99_delta_pct,omitempty"`
+	HasP99Pct   bool    `json:"has_p99_pct"`
+}
+
 type CompareReport struct {
 	BaselinePath string        `json:"baseline"`
 	CurrentPath  string        `json:"current"`
 	Metrics      []MetricDelta `json:"metrics"`
+	PerCall      []CallDelta   `json:"per_call,omitempty"`
 	Checks       *ChecksReport `json:"checks,omitempty"`
 }
 
@@ -119,7 +140,7 @@ func parsePercentFlag(raw string) (float64, error) {
 
 func runCompare(args []string) int {
 	fs := flag.NewFlagSet("compare", flag.ContinueOnError)
-	output := fs.String("output", "text", "output format: text or json")
+	output := fs.String("output", "text", "output format: text, json, or markdown")
 	asJSON := fs.Bool("json", false, "emit comparison as JSON to stdout (alias for -output json)")
 	maxP50Reg := fs.String("max-p50-regression", "", "fail (exit 1) if p50 latency regressed by more than this percent (e.g. 15%)")
 	maxP95Reg := fs.String("max-p95-regression", "", "fail (exit 1) if p95 latency regressed by more than this percent (e.g. 15%)")
@@ -138,6 +159,7 @@ Exit codes: 0 ok · 1 regression detected · 2 usage error · 3 file/parse error
 Examples:
   hammer compare baseline.json current.json
   hammer compare -max-p99-regression 15% -max-error-delta 0.01 -output json base.json curr.json
+  hammer compare -output markdown base.json curr.json >> "$GITHUB_STEP_SUMMARY"
 
 Options:
 `)
@@ -151,12 +173,15 @@ Options:
 		return exitUsage
 	}
 	switch *output {
-	case "text", "json":
+	case "text", "json", "markdown":
 	default:
-		fmt.Fprintf(os.Stderr, "Error: -output must be \"text\" or \"json\", got %q\n", *output)
+		fmt.Fprintf(os.Stderr, "Error: -output must be \"text\", \"json\", or \"markdown\", got %q\n", *output)
 		return exitUsage
 	}
-	wantJSON := *asJSON || *output == "json"
+	outFmt := *output
+	if *asJSON {
+		outFmt = "json"
+	}
 
 	if fs.NArg() != 2 {
 		fmt.Fprintln(os.Stderr, "Error: expected exactly two report paths: <baseline.json> <current.json>")
@@ -201,7 +226,7 @@ Options:
 		return exitSetup
 	}
 
-	colorOut = colorEnabled(os.Stdout) && !wantJSON
+	colorOut = colorEnabled(os.Stdout) && outFmt == "text"
 
 	thr := compareThresholds{
 		maxP50RegressionPct: p50Pct,
@@ -212,14 +237,17 @@ Options:
 	}
 	comp := buildCompareReport(basePath, currPath, baseRep, currRep, thr)
 
-	if wantJSON {
+	switch outFmt {
+	case "json":
 		enc := json.NewEncoder(os.Stdout)
 		enc.SetIndent("", "  ")
 		if err := enc.Encode(comp); err != nil {
 			fmt.Fprintf(os.Stderr, "Error: encode compare report: %v\n", err)
 			return exitSetup
 		}
-	} else {
+	case "markdown":
+		renderCompareMarkdown(os.Stdout, comp)
+	default:
 		renderCompareText(os.Stdout, comp)
 	}
 
@@ -270,6 +298,7 @@ func buildCompareReport(basePath, currPath string, base, curr *JSONReport, thr c
 		BaselinePath: basePath,
 		CurrentPath:  currPath,
 		Metrics:      metrics,
+		PerCall:      diffPerCall(base.PerCall, curr.PerCall),
 	}
 	if !thr.configured() {
 		return rep
@@ -357,6 +386,74 @@ func buildCompareReport(basePath, currPath string, base, curr *JSONReport, thr c
 	return rep
 }
 
+func callKey(c CallReport) string {
+	if c.Name != "" {
+		return c.Name
+	}
+	return c.Method + " " + c.URL
+}
+
+func diffPerCall(baseCalls, currCalls []CallReport) []CallDelta {
+	if len(baseCalls) == 0 && len(currCalls) == 0 {
+		return nil
+	}
+	order := make([]string, 0, len(baseCalls)+len(currCalls))
+	baseMap := make(map[string]CallReport, len(baseCalls))
+	for _, bc := range baseCalls {
+		k := callKey(bc)
+		if _, seen := baseMap[k]; !seen {
+			order = append(order, k)
+		}
+		baseMap[k] = bc
+	}
+	currMap := make(map[string]CallReport, len(currCalls))
+	for _, cc := range currCalls {
+		k := callKey(cc)
+		if _, seen := baseMap[k]; !seen {
+			if _, seen2 := currMap[k]; !seen2 {
+				order = append(order, k)
+			}
+		}
+		currMap[k] = cc
+	}
+	out := make([]CallDelta, 0, len(order))
+	for _, k := range order {
+		bc := baseMap[k]
+		cc := currMap[k]
+		cd := CallDelta{
+			Key:        k,
+			Name:       cc.Name,
+			Method:     cc.Method,
+			URL:        cc.URL,
+			BaseCount:  bc.Count,
+			CurrCount:  cc.Count,
+			BaseErrors: bc.Errors,
+			CurrErrors: cc.Errors,
+			BaseP95Ms:  bc.P95Ms,
+			CurrP95Ms:  cc.P95Ms,
+			BaseP99Ms:  bc.P99Ms,
+			CurrP99Ms:  cc.P99Ms,
+		}
+		if cd.Name == "" {
+			cd.Name = bc.Name
+		}
+		if cd.Method == "" {
+			cd.Method = bc.Method
+			cd.URL = bc.URL
+		}
+		if bc.P95Ms > 0 {
+			cd.HasP95Pct = true
+			cd.P95DeltaPct = ((cc.P95Ms - bc.P95Ms) / bc.P95Ms) * 100
+		}
+		if bc.P99Ms > 0 {
+			cd.HasP99Pct = true
+			cd.P99DeltaPct = ((cc.P99Ms - bc.P99Ms) / bc.P99Ms) * 100
+		}
+		out = append(out, cd)
+	}
+	return out
+}
+
 func renderCompareText(w io.Writer, rep *CompareReport) {
 	fmt.Fprintln(w, po("=== Compare ===", cOrange, cBold))
 	fmt.Fprintf(w, "%s %s\n", po("Baseline:", cDim), rep.BaselinePath)
@@ -372,5 +469,77 @@ func renderCompareText(w io.Writer, rep *CompareReport) {
 		fmt.Fprintf(w, "  %-14s %12.4g %12.4g %+14.4g %10s\n",
 			m.Name, m.Baseline, m.Current, m.Delta, pct)
 	}
+	if len(rep.PerCall) > 1 || (len(rep.PerCall) == 1 && rep.PerCall[0].Name != "") {
+		fmt.Fprintln(w)
+		fmt.Fprintln(w, po("--- Per call ---", cDim))
+		fmt.Fprintf(w, "  %-24s %10s %10s %10s %10s\n",
+			po("Endpoint", cDim), po("p95 Base", cDim), po("p95 Curr", cDim), po("p99 Curr", cDim), po("Err Base->Curr", cDim))
+		for _, c := range rep.PerCall {
+			p95Str := fmt.Sprintf("%.2fms", c.CurrP95Ms)
+			if c.HasP95Pct {
+				p95Str = fmt.Sprintf("%.2fms(%+.1f%%)", c.CurrP95Ms, c.P95DeltaPct)
+			}
+			fmt.Fprintf(w, "  %-24s %9.2fms %16s %9.2fms %d->%d\n",
+				c.Key, c.BaseP95Ms, p95Str, c.CurrP99Ms, c.BaseErrors, c.CurrErrors)
+		}
+	}
 	printChecks(w, rep.Checks)
+}
+
+func renderCompareMarkdown(w io.Writer, rep *CompareReport) {
+	verdict := "No regression checks configured"
+	if rep.Checks != nil {
+		if rep.Checks.Passed {
+			verdict = "PASS"
+		} else {
+			verdict = "FAIL"
+		}
+	}
+	fmt.Fprintf(w, "## hammer compare — %s\n\n", verdict)
+	fmt.Fprintf(w, "- **Baseline**: `%s`\n- **Current**: `%s`\n\n", rep.BaselinePath, rep.CurrentPath)
+
+	fmt.Fprintln(w, "| Metric | Baseline | Current | Delta | Change |")
+	fmt.Fprintln(w, "|---|---:|---:|---:|---:|")
+	for _, m := range rep.Metrics {
+		pct := "n/a"
+		if m.HasPctBase {
+			pct = fmt.Sprintf("%+.2f%%", m.DeltaPct)
+		}
+		fmt.Fprintf(w, "| `%s` | %.4g | %.4g | %+.4g | %s |\n",
+			m.Name, m.Baseline, m.Current, m.Delta, pct)
+	}
+
+	if len(rep.PerCall) > 0 {
+		fmt.Fprintln(w, "\n### Per Endpoint")
+		fmt.Fprintln(w)
+		fmt.Fprintln(w, "| Endpoint | Base p95 (ms) | Curr p95 (ms) | p95 Change | Curr p99 (ms) | Errors (Base -> Curr) |")
+		fmt.Fprintln(w, "|---|---:|---:|---:|---:|---:|")
+		for _, c := range rep.PerCall {
+			p95Chg := "n/a"
+			if c.HasP95Pct {
+				p95Chg = fmt.Sprintf("%+.2f%%", c.P95DeltaPct)
+			}
+			fmt.Fprintf(w, "| `%s` | %.2f | %.2f | %s | %.2f | %d -> %d |\n",
+				c.Key, c.BaseP95Ms, c.CurrP95Ms, p95Chg, c.CurrP99Ms, c.BaseErrors, c.CurrErrors)
+		}
+	}
+
+	if rep.Checks != nil && len(rep.Checks.Results) > 0 {
+		fmt.Fprintln(w, "\n### Regression Checks")
+		fmt.Fprintln(w)
+		fmt.Fprintln(w, "| Check | Actual | Limit | Result |")
+		fmt.Fprintln(w, "|---|---:|---:|---|")
+		for _, r := range rep.Checks.Results {
+			status := "PASS"
+			if !r.OK {
+				status = "FAIL"
+			}
+			actualStr := fmt.Sprintf("%.4g %s", r.Actual, r.Unit)
+			if r.Reason != "" {
+				actualStr = r.Reason
+			}
+			fmt.Fprintf(w, "| `%s` | %s | %.4g %s | **%s** |\n",
+				r.Name, strings.TrimSpace(actualStr), r.Limit, r.Unit, status)
+		}
+	}
 }

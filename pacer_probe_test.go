@@ -110,6 +110,39 @@ func TestRunProbe_findsMaxSafeRPSAndBreakingPoint(t *testing.T) {
 	}
 }
 
+func TestRunProbe_adaptiveDoublingAndBinarySearch(t *testing.T) {
+	// Adaptive mode should exponentially double (10 -> 20 -> 40 -> 80) on a fast server.
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer srv.Close()
+
+	var code int
+	out := captureStdout(t, func() {
+		code = runProbe([]string{
+			"-url", srv.URL,
+			"-adaptive",
+			"-start-rps", "10",
+			"-max-rps", "80",
+			"-precision", "10",
+			"-step-duration", "80ms",
+			"-drain", "100ms",
+			"-output", "json",
+			"-quiet",
+		})
+	})
+	if code != exitOK {
+		t.Fatalf("adaptive probe exit=%d; want 0\n%s", code, out)
+	}
+	var rep ProbeReport
+	if err := json.Unmarshal([]byte(out), &rep); err != nil {
+		t.Fatalf("invalid adaptive probe JSON: %v\n%s", err, out)
+	}
+	if rep.Mode != "adaptive" || rep.MaxSafeRPS != 80 || len(rep.Steps) != 4 {
+		t.Errorf("unexpected adaptive report: mode=%q maxSafe=%d steps=%d", rep.Mode, rep.MaxSafeRPS, len(rep.Steps))
+	}
+}
+
 func TestRunProbe_usageErrors(t *testing.T) {
 	if code := runProbe([]string{"-h"}); code != exitOK {
 		t.Errorf("-h exit=%d; want 0", code)

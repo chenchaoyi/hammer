@@ -179,9 +179,10 @@ type Call struct {
 	// conflicts with the Content-Type implied by Type, Headers wins.
 	Headers map[string]string `json:"Headers,omitempty"`
 	// Optional business-level response assertions.
-	ExpectStatus      []int  `json:"ExpectStatus,omitempty"`
-	ExpectContains    string `json:"ExpectContains,omitempty"`
-	ExpectNotContains string `json:"ExpectNotContains,omitempty"`
+	ExpectStatus      []int             `json:"ExpectStatus,omitempty"`
+	ExpectContains    string            `json:"ExpectContains,omitempty"`
+	ExpectNotContains string            `json:"ExpectNotContains,omitempty"`
+	ExpectJSON        map[string]string `json:"ExpectJSON,omitempty"`
 
 	// headerList preserves multi-value headers (e.g. repeated CLI -header flags).
 	headerList      []HeaderKV
@@ -235,9 +236,9 @@ func (c *Call) LatencySnapshot() hist.Snapshot {
 }
 
 // HasBodyAssertions reports whether the response body must be inspected for
-// substring assertions.
+// substring or JSON field assertions.
 func (c *Call) HasBodyAssertions() bool {
-	return c.ExpectContains != "" || c.ExpectNotContains != ""
+	return c.ExpectContains != "" || c.ExpectNotContains != "" || len(c.ExpectJSON) > 0
 }
 
 // AcceptsStatus checks per-call ExpectStatus when configured. If ExpectStatus
@@ -474,6 +475,24 @@ func (p *Profile) ApplyDefaultAssertions(contains, notContains string) {
 		}
 		if notContains != "" && c.ExpectNotContains == "" {
 			c.ExpectNotContains = notContains
+		}
+	}
+}
+
+// ApplyDefaultJSONAssertions merges CLI -expect-json path=value assertions onto
+// every call without overwriting per-call expectations for the same path.
+func (p *Profile) ApplyDefaultJSONAssertions(assertions map[string]string) {
+	if len(assertions) == 0 {
+		return
+	}
+	for _, c := range p.calls {
+		if c.ExpectJSON == nil {
+			c.ExpectJSON = make(map[string]string, len(assertions))
+		}
+		for k, v := range assertions {
+			if _, exists := c.ExpectJSON[k]; !exists {
+				c.ExpectJSON[k] = v
+			}
 		}
 	}
 }

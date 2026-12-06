@@ -57,8 +57,8 @@ _hammer_completions() {
   prev="${COMP_WORDS[COMP_CWORD-1]}"
   subcmd="${COMP_WORDS[1]}"
 
-  local subcmds="compare probe selftest update completion version help"
-  local main_flags="-url -profile -method -body -content-type -header -data -rps -duration -requests -n -warmup -ramp-up -stages -drain -max-concurrency -timeout -slow -proxy -insecure -http1 -disable-keepalive -no-redirect -cert -key -cacert -ok -expect-body-contains -expect-body-not-contains -max-error-rate -max-p50 -max-p95 -max-p99 -output -json-out -stats-addr -dry-run -quiet -debug -version -h"
+  local subcmds="compare probe from-curl selftest update completion version help"
+  local main_flags="-url -profile -method -body -content-type -header -data -rps -duration -requests -n -warmup -ramp-up -stages -drain -max-concurrency -timeout -slow -proxy -insecure -http1 -disable-keepalive -no-redirect -cert -key -cacert -ok -expect-body-contains -expect-body-not-contains -expect-json -max-error-rate -max-p50 -max-p95 -max-p99 -output -json-out -stats-addr -dry-run -quiet -debug -version -h"
 
   if [[ ${COMP_CWORD} -eq 1 && ${cur} != -* ]]; then
     COMPREPLY=( $(compgen -W "${subcmds}" -- "${cur}") )
@@ -71,7 +71,11 @@ _hammer_completions() {
       return 0
       ;;
     probe)
-      COMPREPLY=( $(compgen -W "-url -profile -method -body -content-type -header -data -start-rps -step-rps -max-rps -step-duration -warmup -drain -timeout -max-concurrency -ok -expect-body-contains -expect-body-not-contains -max-error-rate -max-p50 -max-p95 -max-p99 -output -json -quiet -h" -- "${cur}") )
+      COMPREPLY=( $(compgen -W "-url -profile -method -body -content-type -header -data -start-rps -step-rps -max-rps -adaptive -precision -step-duration -warmup -drain -timeout -max-concurrency -ok -expect-body-contains -expect-body-not-contains -expect-json -max-error-rate -max-p50 -max-p95 -max-p99 -output -json -quiet -h" -- "${cur}") )
+      return 0
+      ;;
+    from-curl)
+      COMPREPLY=( $(compgen -W "-format -name -weight -h" -- "${cur}") )
       return 0
       ;;
     selftest)
@@ -105,6 +109,7 @@ _hammer() {
   subcmds=(
     'compare:Diff two JSON reports and check regressions'
     'probe:Automatically find max safe RPS within SLOs'
+    'from-curl:Convert a curl command into a hammer profile or CLI command'
     'selftest:Smoke-test this binary with no external target'
     'update:Self-update hammer to the latest release'
     'completion:Generate shell completion scripts'
@@ -124,7 +129,7 @@ _hammer() {
       ;;
     compare)
       _arguments \
-        '-output[output format]:format:(text json)' \
+        '-output[output format]:format:(text json markdown)' \
         '-json[emit JSON output]' \
         '-max-p50-regression[max p50 regression percent]:pct:' \
         '-max-p95-regression[max p95 regression percent]:pct:' \
@@ -141,13 +146,23 @@ _hammer() {
         '-start-rps[starting RPS]:rps:' \
         '-step-rps[RPS increment per step]:rps:' \
         '-max-rps[maximum RPS ceiling]:rps:' \
+        '-adaptive[exponential doubling + binary search mode]' \
+        '-precision[adaptive convergence precision]:rps:' \
         '-step-duration[duration per step]:duration:' \
+        '*-expect-json[JSON field assertion path=value]:expr:' \
         '-max-error-rate[SLO max error rate]:fraction:' \
         '-max-p95[SLO max p95 latency]:duration:' \
         '-max-p99[SLO max p99 latency]:duration:' \
         '-output[output format]:format:(text json)' \
         '-json[emit JSON output]' \
         '-quiet[suppress progress logs]'
+      return
+      ;;
+    from-curl)
+      _arguments \
+        '-format[output format]:format:(profile cmd)' \
+        '-name[optional Call name]:name:' \
+        '-weight[call weight]:weight:'
       return
       ;;
     selftest)
@@ -208,6 +223,7 @@ compdef _hammer hammer
 const fishCompletionScript = `# fish completion for hammer
 complete -c hammer -f -n "__fish_use_subcommand" -a "compare" -d "Diff two JSON reports and check regressions"
 complete -c hammer -f -n "__fish_use_subcommand" -a "probe" -d "Find max safe RPS within SLOs"
+complete -c hammer -f -n "__fish_use_subcommand" -a "from-curl" -d "Convert curl command to hammer profile/CLI"
 complete -c hammer -f -n "__fish_use_subcommand" -a "selftest" -d "Smoke-test this binary"
 complete -c hammer -f -n "__fish_use_subcommand" -a "update" -d "Self-update to latest release"
 complete -c hammer -f -n "__fish_use_subcommand" -a "completion" -d "Generate shell completions"
