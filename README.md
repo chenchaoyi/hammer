@@ -33,13 +33,14 @@ Pick a task — jump into the linked guide for full options and examples:
 | Preview rendered requests before hitting target | `hammer -profile p.json -dry-run` | [Workflows](docs/workflows.md#dry-run-preview) |
 | Warm up caches/JIT, run exact count, drain cleanly | `hammer -url URL -warmup 3s -n 500 -rps 100 -drain 5s` | [Workflows](docs/workflows.md#warmup-exact-requests--graceful-drain) |
 | Ramp up or run staged load | `hammer -url URL -stages "20:10s,50:20s,100:20s"` | [Workflows](docs/workflows.md#ramp-up--staged-load) |
-| Find max safe RPS within SLOs automatically | `hammer probe -url URL -start-rps 20 -step-rps 20 -max-p99 200ms` | [Workflows](docs/workflows.md#capacity-discovery-hammer-probe) |
-| Diff baseline vs current report for regressions | `hammer compare -max-p99-regression 15% base.json curr.json` | [Workflows](docs/workflows.md#baseline-regression-gate-hammer-compare) |
-| Catch "HTTP 200" business-logic errors | `hammer -url URL -expect-body-contains '"code":0'` | [Flags](docs/flags.md#assertions--slos) |
+| Find max safe RPS within SLOs automatically | `hammer probe -adaptive -url URL -start-rps 20 -max-rps 2000 -max-p99 200ms` | [Workflows](docs/workflows.md#capacity-discovery-hammer-probe) |
+| Diff baseline vs current (text, JSON, or PR Markdown) | `hammer compare -max-p99-regression 15% -output markdown base.json curr.json` | [Workflows](docs/workflows.md#baseline-regression-gate-hammer-compare) |
+| Catch "HTTP 200" business-logic errors (JSON/substring) | `hammer -url URL -expect-json 'code=0' -expect-json 'data.ok=true'` | [Flags](docs/flags.md#assertions--slos) |
+| Convert a DevTools/Postman `curl` command to a profile | `pbpaste \| hammer from-curl` (`-format cmd` for CLI) | [Workflows](docs/workflows.md#import-from-curl-hammer-from-curl) |
 | Inject real CSV rows or file lines into requests | `hammer -url 'https://api/u/{{ data "id" }}' -data users.csv` | [Profiles & Templates](docs/profiles-and-templates.md#csv--file-data-pools) |
 | Send payload from file, custom `Host`, or mTLS | `hammer -url URL -method POST -body @req.json -header 'Host: api.local'` | [Flags](docs/flags.md#protocol--security) |
 | Scrape live JSON stats or Prometheus metrics | `hammer -url URL -duration 5m -stats-addr :9001` (`/stats?format=json`, `/metrics`) | [Workflows](docs/workflows.md#live-monitoring--prometheus) |
-| Enable shell Tab completion | `eval "$(hammer completion zsh)"` (`bash` / `zsh` / `fish`) | [Workflows](docs/workflows.md#shell-completion) |
+| Enable shell Tab completion (automatic via Homebrew) | `eval "$(hammer completion zsh)"` (`bash` / `zsh` / `fish`) | [Workflows](docs/workflows.md#shell-completion) |
 
 ## Install
 
@@ -120,7 +121,7 @@ hammer selftest -output json    # offline end-to-end smoke test (no external tar
 | [docs/flags.md](docs/flags.md) | Complete CLI flag reference grouped by task + behavior notes |
 | [docs/profiles-and-templates.md](docs/profiles-and-templates.md) | Weighted profiles, per-call assertions, template functions, CSV & file data pools |
 | [docs/workflows.md](docs/workflows.md) | `hammer probe`, `hammer compare`, `-stages`/`-ramp-up`, `-dry-run`, `/stats` & Prometheus `/metrics`, `testserver`, completions |
-| [docs/json-schema.md](docs/json-schema.md) | Exact JSON report schemas for `run`, `probe`, `compare`, `dry-run`, `selftest`, and `update -check` |
+| [docs/json-schema.md](docs/json-schema.md) | Exact JSON report schemas + [schemas/](schemas/) (`profile.schema.json`, `report.schema.json`) |
 | [skills/hammer/SKILL.md](skills/hammer/SKILL.md) | Open-standard Agent Skill for driving `hammer` |
 | [CHANGELOG.md](CHANGELOG.md) | Release history |
 
@@ -153,15 +154,17 @@ engine.go              # HTTP client/mTLS, request execution, httptrace, asserti
 pacer.go               # High-precision deadline pacer, -ramp-up, and -stages schedules
 report.go              # Text/JSON reporting, TTY ASCII histogram, /stats & Prometheus /metrics
 slo.go                 # SLO threshold evaluation and `hammer compare`
-probe.go               # `hammer probe` automated capacity / breaking-point discovery
+probe.go               # `hammer probe` linear & adaptive capacity discovery
+fromcurl.go            # `hammer from-curl` curl-to-profile/CLI converter
 completion.go          # `hammer completion` (bash / zsh / fish)
 color.go               # TTY-gated ANSI color helpers
 selftest.go            # `hammer selftest` in-process smoke test
 update.go              # `hammer update` self-updater with mirror & checksum verification
 install.sh             # POSIX sh release installer with mirror fallback & atomic install
-internal/hist/         # Hybrid exact + O(1) bounded-memory logarithmic latency histogram
+internal/hist/         # Hybrid exact + lock-free O(1) logarithmic latency histogram
 profile/               # Weighted profile parser, templates, CSV/file data pools
 profiles/              # Example traffic profiles
+schemas/               # JSON Schema files (profile.schema.json, report.schema.json)
 cmd/testserver/        # Local benchmark & chaos HTTP target (/hello, /hello_in_json, /bench)
 docs/                  # Focused user & JSON schema documentation
 skills/hammer/         # Open-standard Agent Skill

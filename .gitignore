@@ -25,8 +25,9 @@ _testmain.go
 # macOS
 .DS_Store
 
-# GoReleaser build output
+# GoReleaser build output & generated release completions
 /dist/
+/completions/
 
 # Local AI agent settings/state (keep shared standards like AGENTS.md and skills/ tracked)
 .claude/

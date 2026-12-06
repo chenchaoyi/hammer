@@ -2,6 +2,10 @@
 
 Every machine-readable mode in `hammer` writes strictly valid JSON to **stdout** and keeps all progress/diagnostic logs on **stderr**.
 
+Machine-readable JSON Schema (Draft 2020-12) files live in `schemas/`:
+- [schemas/profile.schema.json](../schemas/profile.schema.json)
+- [schemas/report.schema.json](../schemas/report.schema.json)
+
 ## 1. Load Test Report (`hammer -output json` / `-json-out`)
 
 Also served live at `GET /stats?format=json` (or with `Accept: application/json`).
@@ -83,6 +87,7 @@ Also served live at `GET /stats?format=json` (or with `Accept: application/json`
 
 ```json
 {
+  "mode": "adaptive",
   "target": "https://api.example.com/health",
   "start_rps": 20,
   "step_rps": 20,
@@ -117,6 +122,26 @@ Also served live at `GET /stats?format=json` (or with `Accept: application/json`
   "metrics": [
     { "name": "achieved_rps", "unit": "rps", "baseline": 100, "current": 98, "delta": -2, "delta_pct": -2, "has_pct_base": true },
     { "name": "p99_ms", "unit": "ms", "baseline": 100, "current": 108, "delta": 8, "delta_pct": 8, "has_pct_base": true }
+  ],
+  "per_call": [
+    {
+      "key": "get-user",
+      "name": "get-user",
+      "method": "GET",
+      "url": "https://api.example.com/users/1",
+      "base_count": 1000,
+      "curr_count": 990,
+      "base_errors": 0,
+      "curr_errors": 2,
+      "base_p95_ms": 24.0,
+      "curr_p95_ms": 28.8,
+      "p95_delta_pct": 20.0,
+      "has_p95_pct": true,
+      "base_p99_ms": 40.0,
+      "curr_p99_ms": 45.0,
+      "p99_delta_pct": 12.5,
+      "has_p99_pct": true
+    }
   ],
   "checks": {
     "passed": true,

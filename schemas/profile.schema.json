@@ -1,0 +1,70 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://raw.githubusercontent.com/chenchaoyi/hammer/master/schemas/profile.schema.json",
+  "title": "hammer Traffic Profile",
+  "description": "Weighted HTTP traffic mix for the hammer load generator. Accepts an array of Call objects (case-insensitive keys in hammer).",
+  "type": "array",
+  "minItems": 1,
+  "items": {
+    "type": "object",
+    "required": ["Weight", "Method", "URL"],
+    "properties": {
+      "Name": {
+        "type": "string",
+        "description": "Optional endpoint label displayed in per-call text/JSON reports and hammer compare."
+      },
+      "Weight": {
+        "type": "number",
+        "exclusiveMinimum": 0,
+        "description": "Positive selection weight; probability is Weight / sum(Weight)."
+      },
+      "Method": {
+        "type": "string",
+        "minLength": 1,
+        "examples": ["GET", "POST", "PUT", "PATCH", "DELETE", "HEAD"],
+        "description": "HTTP request method."
+      },
+      "URL": {
+        "type": "string",
+        "minLength": 1,
+        "description": "Full request URL including scheme. Supports Go text/template placeholders ({{ uuid }}, {{ randInt N }}, {{ data \"col\" }}, etc.)."
+      },
+      "Body": {
+        "type": "string",
+        "description": "Optional request body string. Supports Go text/template placeholders."
+      },
+      "Type": {
+        "type": "string",
+        "description": "Optional Content-Type hint: REST (application/json; charset=utf-8), WWW (application/x-www-form-urlencoded), or any raw MIME value."
+      },
+      "Headers": {
+        "type": "object",
+        "additionalProperties": { "type": "string" },
+        "description": "Per-call HTTP headers (templating and Host override supported). Takes precedence over Type and global CLI -header flags."
+      },
+      "ExpectStatus": {
+        "type": "array",
+        "items": {
+          "type": "integer",
+          "minimum": 100,
+          "maximum": 599
+        },
+        "description": "Explicit allowlist of HTTP status codes considered successful for this call."
+      },
+      "ExpectContains": {
+        "type": "string",
+        "description": "Fail request (category: assertion) if response body does not contain this substring."
+      },
+      "ExpectNotContains": {
+        "type": "string",
+        "description": "Fail request (category: assertion) if response body contains this substring."
+      },
+      "ExpectJSON": {
+        "type": "object",
+        "additionalProperties": { "type": "string" },
+        "description": "Structured JSON field assertions mapping dot-separated paths (e.g. 'code', 'data.status', 'items.0.id') to expected stringified scalar values."
+      }
+    },
+    "additionalProperties": false
+  }
+}

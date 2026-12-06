@@ -2,6 +2,17 @@
 
 All notable changes to `hammer` are documented in this file.
 
+## [v1.8.0] - 2026-12-06
+
+### Added
+- **Adaptive capacity probing (`hammer probe -adaptive`)**: exponentially doubles RPS until the first SLO failure, then binary-searches down to `-precision` (default `-step-rps`) to pinpoint the breaking point in O(log N) steps.
+- **Enhanced `hammer compare`**: per-endpoint (`per_call`) diff matching by `Name` or `Method + URL`, plus `-output markdown` for GitHub Actions `$GITHUB_STEP_SUMMARY` and PR comments.
+- **Structured JSON response assertions**: repeatable `-expect-json 'path=value'` CLI flag and per-call `ExpectJSON` map supporting dot-separated keys and array indices (`code=0`, `data.items.0.id=42`) using stdlib `encoding/json` (`UseNumber`).
+- **`hammer from-curl` subcommand**: converts browser DevTools / Postman `curl` commands (from stdin or args) into a `hammer` JSON profile or `-format cmd` CLI command.
+- **Official JSON Schemas**: `schemas/profile.schema.json` and `schemas/report.schema.json` (Draft 2020-12) for IDE autocomplete/validation and strict Agent consumption.
+- **Native Homebrew shell completions**: GoReleaser now generates and bundles `bash`, `zsh`, and `fish` completions inside release archives and `Casks/hammer.rb`.
+- **Lock-free histogram hot path & Go benchmarks**: `internal/hist` switches to lock-free `atomic.Uint64` buckets after spilling beyond exact mode, backed by `Benchmark*` tests in `internal/hist/histogram_test.go` and `bench_test.go`.
+
 ## [v1.7.0] - 2026-12-06
 
 ### Added

@@ -46,8 +46,11 @@ Use a traffic profile whenever you need weighted multi-endpoint mixes, per-call 
 | `ExpectStatus` | no | Explicit allowlist of HTTP status codes for this call (overrides default 2xx/3xx and `-ok`). |
 | `ExpectContains` | no | Fail the request (`assertion`) if response body does not contain this substring. |
 | `ExpectNotContains` | no | Fail the request (`assertion`) if response body contains this substring. |
+| `ExpectJSON` | no | Map of dot-separated JSON field paths to expected stringified scalar values (e.g. `{"code": "0", "data.status": "ok"}`). |
 
-> **Global defaults**: CLI `-header`, `-expect-body-contains`, and `-expect-body-not-contains` automatically apply as defaults to every call in `-profile` mode without overwriting call-specific settings.
+> **IDE Autocomplete & Validation**: Reference [schemas/profile.schema.json](../schemas/profile.schema.json) in your editor (VS Code / JetBrains) for schema validation and field completion.
+>
+> **Global defaults**: CLI `-header`, `-expect-body-contains`, `-expect-body-not-contains`, and `-expect-json` automatically apply as defaults to every call in `-profile` mode without overwriting call-specific settings.
 
 ## Template Functions
 

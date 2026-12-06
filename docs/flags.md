@@ -52,6 +52,7 @@ Any configured `-max-*` flag turns the run into a pass/fail gate (exit `1` on br
 | `-ok` | `""` | Comma-separated extra status codes treated as success (e.g. `"404,409"`). 2xx and 3xx are always OK unless overridden by per-call `ExpectStatus`. |
 | `-expect-body-contains` | `""` | Fail request (category `assertion`) if response body lacks this substring. |
 | `-expect-body-not-contains` | `""` | Fail request (category `assertion`) if response body contains this substring. |
+| `-expect-json` | _(none)_ | Repeatable `path=value` JSON assertion (e.g. `-expect-json 'code=0'`, `-expect-json 'data.items.0.id=42'`). Ignores JSON formatting/whitespace. |
 | `-max-error-rate` | `-1` | Fail (exit `1`) if `errors / (errors + received)` exceeds fraction `[0,1]`; `-1` disables, `0` allows zero errors. |
 | `-max-p50` | `0` | Fail (exit `1`) if p50 latency exceeds this duration (`0` disables). |
 | `-max-p95` | `0` | Fail (exit `1`) if p95 latency exceeds this duration (`0` disables). |

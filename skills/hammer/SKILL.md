@@ -25,8 +25,9 @@ Install if missing:
 | Single SLO load test | `hammer -url URL -rps 50 -duration 15s -output json -quiet -max-error-rate 0.01 -max-p99 500ms` |
 | Warm up + exact request count | `hammer -url URL -warmup 3s -n 500 -rps 100 -drain 5s -output json -quiet` |
 | Validate templates/profile before hitting target | `hammer -profile - -dry-run -output json` |
-| Find max safe RPS within SLOs | `hammer probe -url URL -start-rps 20 -step-rps 20 -max-rps 200 -step-duration 10s -max-p99 250ms -output json -quiet` |
-| Compare baseline vs current release | `hammer compare -max-p99-regression 15% -max-rps-drop 10% -max-error-delta 0.01 -output json base.json curr.json` |
+| Find max safe RPS within SLOs (adaptive binary search) | `hammer probe -adaptive -url URL -start-rps 20 -max-rps 2000 -precision 20 -step-duration 10s -max-p99 250ms -output json -quiet` |
+| Compare baseline vs current (JSON or GitHub Markdown) | `hammer compare -max-p99-regression 15% -max-rps-drop 10% -max-error-delta 0.01 -output json base.json curr.json` |
+| Convert a `curl` command into a hammer profile | `echo 'curl ...' \| hammer from-curl` (`-format cmd` for CLI) |
 | Staged / ramped traffic | `hammer -url URL -stages "20:10s,50:20s,100:20s" -output json -quiet` |
 
 ## 3. Stable Exit Codes
@@ -48,7 +49,8 @@ hammer -url 'https://api.example.com/v1/users/{{ data "user_id" }}' \
        -header 'Authorization: Bearer {{ data "token" }}' \
        -header 'X-Request-Id: {{ uuid }}' \
        -data users.csv \
-       -expect-body-contains '"code":0' \
+       -expect-json 'code=0' \
+       -expect-json 'data.status=ok' \
        -expect-body-not-contains '"error"' \
        -rps 30 -n 300 -output json -quiet
 ```

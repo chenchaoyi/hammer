@@ -18,6 +18,7 @@ project_name: hammer
 before:
   hooks:
     - go mod tidy
+    - sh -c 'mkdir -p completions && go run . completion bash > completions/hammer.bash && go run . completion zsh > completions/_hammer && go run . completion fish > completions/hammer.fish'
 
 builds:
   - id: hammer
@@ -53,6 +54,7 @@ archives:
     files:
       - LICENSE
       - README.md
+      - completions/*
 
 checksum:
   # install.sh fetches SHA256SUMS and verifies the archive against it; the
@@ -89,6 +91,10 @@ homebrew_casks:
   - name: hammer
     binaries:
       - hammer
+    completions:
+      bash: completions/hammer.bash
+      zsh: completions/_hammer
+      fish: completions/hammer.fish
     repository:
       owner: chenchaoyi
       name: homebrew-tap

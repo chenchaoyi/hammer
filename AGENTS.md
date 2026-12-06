@@ -8,18 +8,20 @@ Shared engineering instructions for any coding agent or human contributor workin
 
 ## Architecture & Layout
 
-- `hammer.go` — CLI entrypoint, subcommand dispatch (`probe`, `compare`, `selftest`, `update`, `completion`, `version`, `help`), grouped help, flag parsing, `-dry-run`, warmup/requests/drain load orchestration.
-- `engine.go` — `Counter`, HTTP/mTLS/HTTP1.1/keep-alive transport, per-request execution, `httptrace` timing breakdown, byte throughput, body assertions, error classification & `error_samples`, live `tick()` monitor.
+- `hammer.go` — CLI entrypoint, subcommand dispatch (`probe`, `compare`, `from-curl`, `selftest`, `update`, `completion`, `version`, `help`), grouped help, flag parsing, `-dry-run`, warmup/requests/drain load orchestration.
+- `engine.go` — `Counter`, HTTP/mTLS/HTTP1.1/keep-alive transport, per-request execution, `httptrace` timing breakdown, byte throughput, substring & JSON field assertions (`-expect-json`), error classification & `error_samples`, live `tick()` monitor.
 - `pacer.go` — high-precision deadline pacer + `-ramp-up` and `-stages` rate schedules.
 - `report.go` — `JSONReport`, text/JSON summary rendering, TTY ASCII latency histogram, per-call breakdown, live `/stats` (text + JSON) & Prometheus `/metrics` handlers.
-- `slo.go` — SLO threshold evaluation and `hammer compare` baseline regression diffing.
-- `probe.go` — `hammer probe` automated capacity / breaking-point discovery.
+- `slo.go` — SLO threshold evaluation and `hammer compare` (global + per-call diff, text / JSON / Markdown).
+- `probe.go` — `hammer probe` linear & `-adaptive` (exponential + binary search) capacity discovery.
+- `fromcurl.go` — `hammer from-curl` curl-to-profile/CLI converter.
 - `completion.go` — `hammer completion` (`bash`, `zsh`, `fish`).
 - `color.go` — TTY-gated ANSI color helpers (`NO_COLOR` / `TERM=dumb` aware). Plain mode must stay byte-stable.
 - `selftest.go` — `hammer selftest` in-process smoke test (no network required).
 - `update.go` — `hammer update` self-updater with GitHub release lookup, mirror fallback, checksum verification, and atomic replacement.
-- `internal/hist/` — hybrid exact + O(1) bounded-memory logarithmic latency histogram shared by `Counter` and `profile.Call`.
-- `profile/profile.go` — weighted traffic profile parser, `Name`/per-call metrics, `ExpectStatus`/`ExpectContains`/`ExpectNotContains`, multi-value default headers, CSV `-data` pools, and `text/template` expansion (`uuid`, `randInt`, `randIntRange`, `randString`, `pickOne`, `now`, `nowNano`, `env`, `seq`, `pickFile`, `nextFile`, `data`).
+- `internal/hist/` — hybrid exact + lock-free O(1) bounded-memory logarithmic latency histogram shared by `Counter` and `profile.Call`.
+- `profile/profile.go` — weighted traffic profile parser, `Name`/per-call metrics, `ExpectStatus`/`ExpectContains`/`ExpectNotContains`/`ExpectJSON`, multi-value default headers, CSV `-data` pools, and `text/template` expansion (`uuid`, `randInt`, `randIntRange`, `randString`, `pickOne`, `now`, `nowNano`, `env`, `seq`, `pickFile`, `nextFile`, `data`).
+- `schemas/` — JSON Schema Draft 2020-12 files (`profile.schema.json`, `report.schema.json`).
 - `profiles/` — example traffic profiles (valid JSON arrays).
 - `cmd/testserver/` — local HTTP benchmark & chaos target (`/hello`, `/hello_in_json`, `/bench`).
 - `docs/` — modular user guides (`flags.md`, `profiles-and-templates.md`, `workflows.md`, `json-schema.md`).

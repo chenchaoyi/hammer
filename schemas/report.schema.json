@@ -1,0 +1,143 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://raw.githubusercontent.com/chenchaoyi/hammer/master/schemas/report.schema.json",
+  "title": "hammer JSON Report",
+  "description": "Structured load test output emitted by `hammer -output json`, `-json-out`, and `GET /stats?format=json`.",
+  "type": "object",
+  "required": [
+    "start_time",
+    "end_time",
+    "duration_sec",
+    "target_rps",
+    "achieved_rps",
+    "profile",
+    "sent",
+    "received",
+    "errors",
+    "canceled",
+    "slow",
+    "error_rate",
+    "slow_threshold_sec",
+    "status_codes",
+    "network_errors",
+    "latency_ms",
+    "per_call"
+  ],
+  "properties": {
+    "start_time": { "type": "string", "format": "date-time" },
+    "end_time": { "type": "string", "format": "date-time" },
+    "duration_sec": { "type": "number", "minimum": 0 },
+    "target_rps": { "type": "integer", "minimum": 0 },
+    "achieved_rps": { "type": "number", "minimum": 0 },
+    "profile": { "type": "string" },
+    "sent": { "type": "integer", "minimum": 0 },
+    "received": { "type": "integer", "minimum": 0 },
+    "errors": { "type": "integer", "minimum": 0 },
+    "canceled": { "type": "integer", "minimum": 0 },
+    "slow": { "type": "integer", "minimum": 0 },
+    "error_rate": { "type": "number", "minimum": 0, "maximum": 1 },
+    "slow_threshold_sec": { "type": "number", "minimum": 0 },
+    "bytes_sent": { "type": "integer", "minimum": 0 },
+    "bytes_received": { "type": "integer", "minimum": 0 },
+    "throughput_mb_per_sec": { "type": "number", "minimum": 0 },
+    "status_codes": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": ["code", "count"],
+        "properties": {
+          "code": { "type": "integer", "minimum": 100, "maximum": 599 },
+          "count": { "type": "integer", "minimum": 0 }
+        }
+      }
+    },
+    "network_errors": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": ["category", "count"],
+        "properties": {
+          "category": { "type": "string", "enum": ["canceled", "timeout", "dns", "conn", "tls", "assertion", "other"] },
+          "count": { "type": "integer", "minimum": 0 }
+        }
+      }
+    },
+    "error_samples": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": ["category", "message", "count"],
+        "properties": {
+          "category": { "type": "string" },
+          "message": { "type": "string" },
+          "count": { "type": "integer", "minimum": 1 }
+        }
+      }
+    },
+    "latency_ms": {
+      "type": "object",
+      "required": ["samples", "min", "mean", "p50", "p90", "p95", "p99", "max"],
+      "properties": {
+        "samples": { "type": "integer", "minimum": 0 },
+        "min": { "type": "number", "minimum": 0 },
+        "mean": { "type": "number", "minimum": 0 },
+        "p50": { "type": "number", "minimum": 0 },
+        "p90": { "type": "number", "minimum": 0 },
+        "p95": { "type": "number", "minimum": 0 },
+        "p99": { "type": "number", "minimum": 0 },
+        "max": { "type": "number", "minimum": 0 }
+      }
+    },
+    "timing_ms": {
+      "type": "object",
+      "properties": {
+        "dns_avg_ms": { "type": "number", "minimum": 0 },
+        "conn_avg_ms": { "type": "number", "minimum": 0 },
+        "tls_avg_ms": { "type": "number", "minimum": 0 },
+        "ttfb_avg_ms": { "type": "number", "minimum": 0 },
+        "transfer_avg_ms": { "type": "number", "minimum": 0 },
+        "reused_conns": { "type": "integer", "minimum": 0 }
+      }
+    },
+    "per_call": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": ["method", "url", "count", "errors", "avg_rt_sec"],
+        "properties": {
+          "name": { "type": "string" },
+          "method": { "type": "string" },
+          "url": { "type": "string" },
+          "count": { "type": "integer", "minimum": 0 },
+          "errors": { "type": "integer", "minimum": 0 },
+          "avg_rt_sec": { "type": "number", "minimum": 0 },
+          "p50_ms": { "type": "number", "minimum": 0 },
+          "p95_ms": { "type": "number", "minimum": 0 },
+          "p99_ms": { "type": "number", "minimum": 0 }
+        }
+      }
+    },
+    "checks": {
+      "type": "object",
+      "required": ["passed", "results"],
+      "properties": {
+        "passed": { "type": "boolean" },
+        "results": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "required": ["name", "limit", "actual", "unit", "ok"],
+            "properties": {
+              "name": { "type": "string" },
+              "limit": { "type": "number" },
+              "actual": { "type": "number" },
+              "unit": { "type": "string" },
+              "ok": { "type": "boolean" },
+              "reason": { "type": "string" }
+            }
+          }
+        }
+      }
+    }
+  }
+}
