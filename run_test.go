@@ -361,3 +361,34 @@ func TestRun_dryRunSendsZeroRequests(t *testing.T) {
 		t.Errorf("text dry-run failed: code=%d out=%s", code, textOut)
 	}
 }
+
+func TestRun_stagesAndDataCSVAndAssertions(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte(`{"user":"` + r.URL.Query().Get("u") + `","ok":true}`))
+	}))
+	defer srv.Close()
+
+	csvPath := filepath.Join(t.TempDir(), "users.csv")
+	if err := os.WriteFile(csvPath, []byte("u\nalice\nbob\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	code, stdout, _ := runMain(t,
+		"-url", srv.URL+`?u={{ data "u" }}`,
+		"-data", csvPath,
+		"-stages", "50:100ms,100:100ms",
+		"-expect-body-contains", `"ok":true`,
+		"-quiet", "-output", "json",
+	)
+	if code != exitOK {
+		t.Fatalf("exit = %d; want %d", code, exitOK)
+	}
+	var rep JSONReport
+	if err := json.Unmarshal([]byte(stdout), &rep); err != nil {
+		t.Fatalf("invalid JSON: %v", err)
+	}
+	if rep.Received == 0 || rep.Errors != 0 {
+		t.Errorf("stages run recv=%d errs=%d; want >0, 0", rep.Received, rep.Errors)
+	}
+}

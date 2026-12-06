@@ -12,7 +12,6 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
-	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -22,12 +21,15 @@ import (
 	"github.com/chenchaoyi/hammer/profile"
 )
 
-// headerFlag collects repeatable -header "Key: Value" flags into a map.
-type headerFlag map[string]string
+// headerFlag collects repeatable -header "Key: Value" flags, preserving order
+// and allowing repeated header names (e.g. multiple X-Tag or Cookie headers).
+type headerFlag struct {
+	list []profile.HeaderKV
+}
 
-func (h headerFlag) String() string { return "" }
+func (h *headerFlag) String() string { return "" }
 
-func (h headerFlag) Set(v string) error {
+func (h *headerFlag) Set(v string) error {
 	k, val, ok := strings.Cut(v, ":")
 	if !ok {
 		return fmt.Errorf("header must be in 'Key: Value' form, got %q", v)
@@ -36,8 +38,15 @@ func (h headerFlag) Set(v string) error {
 	if k == "" {
 		return fmt.Errorf("header has empty name: %q", v)
 	}
-	h[k] = strings.TrimSpace(val)
+	h.list = append(h.list, profile.HeaderKV{Key: k, Value: strings.TrimSpace(val)})
 	return nil
+}
+
+func (h *headerFlag) List() []profile.HeaderKV {
+	if h == nil {
+		return nil
+	}
+	return h.list
 }
 
 // resolveBody expands curl-style "@path" values by reading the body from disk.
@@ -91,45 +100,82 @@ var version = "dev"
 // Exit codes. Stable and documented so agents can branch on them.
 const (
 	exitOK     = 0 // run completed; all SLO checks (if any) passed
-	exitChecks = 1 // run completed but one or more SLO thresholds were violated
+	exitChecks = 1 // run completed but one or more SLO/regression checks failed
 	exitUsage  = 2 // bad flags / arguments
 	exitSetup  = 3 // could not load the profile, build the client, or write output
 )
 
 func usage() {
 	out := flag.CommandLine.Output()
-	fmt.Fprintf(out, `hammer %s — lightweight, agent-friendly HTTP load generator
+	fmt.Fprintf(out, `hammer %s — lightweight, agent-friendly HTTP(S) load generator
 
 Usage:
-  hammer -url URL [options]                         # zero-config: hammer a single URL
-  hammer -profile FILE [options]                    # weighted traffic mix from a file
-  hammer -profile - [options]                       # read the profile from stdin
-  hammer compare [options] BASE.json CURR.json      # diff two JSON reports / check regressions
-  hammer update [options]                           # self-update to the latest release
-  hammer selftest [-output json]                    # smoke-test this binary (no target needed)
-  hammer version                                    # print version and exit
+  hammer -url URL [options]                         # zero-config single URL
+  hammer -profile FILE [options]                    # weighted mix from file (or "-" for stdin)
+  hammer probe [options]                            # find max safe RPS within SLOs
+  hammer compare [options] BASE.json CURR.json      # diff two JSON reports / gate regressions
+  hammer selftest [-output json]                    # smoke-test binary (no external target)
+  hammer update [options]                           # self-update to latest release
+  hammer completion <bash|zsh|fish>                 # generate shell completions
+  hammer version                                    # print version
 
-Agent-friendly options:
-  -output json    emit the structured report to stdout (logs stay on stderr)
-  -quiet          suppress the per-second progress monitor
-  -dry-run        validate profile and preview rendered requests without sending traffic
-  -max-error-rate, -max-p50, -max-p95, -max-p99   assert SLOs; a violation exits 1
+Exit codes: 0 ok · 1 SLO/regression violated · 2 usage error · 3 setup/IO error
 
-Exit codes: 0 ok · 1 SLO/regression violated · 2 usage error · 3 setup error
+Target & Payload:
+  -url string                   Single target URL (templating supported)
+  -profile string               Profile JSON file path, or "-" to read from stdin
+  -method string                HTTP method for -url mode (default "GET")
+  -body string                  Request body for -url mode (@path reads from file, @@ escapes @)
+  -content-type string          Content-Type for -url mode: REST, WWW, or raw value
+  -header 'Key: Value'          HTTP header (repeatable, multi-value, templating & Host supported;
+                                merged as default headers in -profile mode)
+  -data string                  CSV file with header row for {{ data "col" }} templates
+
+Load & Shaping:
+  -rps int                      Target requests per second (default 100)
+  -duration duration            Total measurement duration (0 = until -requests or Ctrl+C)
+  -requests, -n int             Stop after dispatching N measured requests (0 = unlimited)
+  -warmup duration              Unrecorded warmup traffic before measuring metrics & SLOs
+  -ramp-up duration             Linearly ramp RPS up to -rps over this duration
+  -stages string                Staged RPS schedule, e.g. "20:10s,50:20s,100:20s"
+  -drain duration               Graceful drain timeout for in-flight requests at shutdown
+  -max-concurrency int          Cap in-flight requests (0 = unlimited)
+  -timeout duration             Per-request HTTP timeout (default 30s)
+
+Protocol & Security:
+  -proxy string                 HTTP proxy URL (e.g. http://127.0.0.1:8888)
+  -insecure                     Skip TLS certificate verification
+  -http1                        Force HTTP/1.1 (disable HTTP/2)
+  -disable-keepalive            Disable HTTP keep-alive connection reuse
+  -no-redirect                  Do not follow HTTP 3xx redirects
+  -cert, -key, -cacert string   Client mTLS cert/key PEM and custom CA PEM files
+
+Assertions & SLOs (drive exit code 1 on failure):
+  -ok string                    Extra status codes treated as success (e.g. "404,409")
+  -expect-body-contains string  Fail request if response body lacks this substring
+  -expect-body-not-contains str Fail request if response body contains this substring
+  -max-error-rate float         Fail if error rate > fraction [0,1] (-1 disables, default -1)
+  -max-p50, -max-p95, -max-p99  Fail if latency percentile exceeds duration (e.g. 250ms)
+
+Output & Diagnostics:
+  -output string                Report format: text or json (stdout; logs stay on stderr)
+  -json-out string              Also write structured JSON report to this file
+  -dry-run                      Validate profile & preview rendered requests without sending traffic
+  -stats-addr string            Serve live /stats (text or ?format=json) & /metrics (Prometheus)
+  -slow duration                Slow response threshold (default 1s)
+  -quiet                        Suppress live per-second progress monitor and info logs
+  -debug                        Verbose per-request logging
+  -version                      Print version and exit
 
 Examples:
   hammer -url https://api.example.com/health -rps 50 -duration 10s
-  hammer -url https://api.example.com/health -n 200 -rps 50 -warmup 2s
-  hammer -url https://api.example.com/users -method POST \
-         -header 'Authorization: Bearer t' -body @payload.json -content-type REST
-  hammer -url https://api.example.com/ -duration 30s \
-         -output json -quiet -max-error-rate 0.01 -max-p99 500ms | jq .checks
-  cat profile.json | hammer -profile - -dry-run
+  hammer -url https://api.example.com/health -warmup 3s -n 500 -rps 100 -drain 5s
+  hammer -url https://api.example.com/items -method POST -body @payload.json -content-type REST
+  hammer -url https://api.example.com/ -stages "20:10s,50:20s,100:20s" -output json -quiet \
+         -max-error-rate 0.01 -max-p99 500ms | jq .checks
+  hammer probe -url https://api.example.com/health -start-rps 20 -step-rps 20 -max-p99 200ms
   hammer compare -max-p99-regression 15%% baseline.json current.json
-
-Options:
 `, version)
-	flag.PrintDefaults()
 }
 
 func main() {
@@ -141,6 +187,10 @@ func main() {
 			os.Exit(runSelftest(os.Args[2:]))
 		case "compare":
 			os.Exit(runCompare(os.Args[2:]))
+		case "probe":
+			os.Exit(runProbe(os.Args[2:]))
+		case "completion":
+			os.Exit(runCompletion(os.Args[2:]))
 		case "version":
 			fmt.Printf("hammer %s\n", version)
 			os.Exit(exitOK)
@@ -155,13 +205,13 @@ func main() {
 
 // DryRunSample represents one rendered request preview produced by -dry-run.
 type DryRunSample struct {
-	Name      string            `json:"name,omitempty"`
-	Weight    float32           `json:"weight"`
-	WeightPct float64           `json:"weight_pct"`
-	Method    string            `json:"method"`
-	URL       string            `json:"url"`
-	Headers   map[string]string `json:"headers,omitempty"`
-	Body      string            `json:"body,omitempty"`
+	Name      string             `json:"name,omitempty"`
+	Weight    float32            `json:"weight"`
+	WeightPct float64            `json:"weight_pct"`
+	Method    string             `json:"method"`
+	URL       string             `json:"url"`
+	Headers   []profile.HeaderKV `json:"headers,omitempty"`
+	Body      string             `json:"body,omitempty"`
 }
 
 func runDryRun(w io.Writer, prof *profile.Profile, profileLabel, output string) int {
@@ -169,32 +219,38 @@ func runDryRun(w io.Writer, prof *profile.Profile, profileLabel, output string) 
 	calls := prof.Calls()
 	samples := make([]DryRunSample, 0, len(calls))
 	for _, call := range calls {
-		u, body, err := call.Render()
+		row := prof.NextDataRow()
+		u, body, hdrs, err := call.RenderRequest(row)
 		if err != nil {
 			fmt.Fprintf(os.Stderr, "Error: render template for %s %s: %v\n", call.Method, call.URL, err)
 			return exitSetup
 		}
-		hdrs, err := call.RenderHeaders()
-		if err != nil {
-			fmt.Fprintf(os.Stderr, "Error: render header template for %s %s: %v\n", call.Method, call.URL, err)
-			return exitSetup
-		}
-		effHeaders := make(map[string]string, len(hdrs)+2)
-		effHeaders["User-Agent"] = "hammer/" + version
-		if call.Method == "PATCH" || call.Method == "PUT" || call.Method == "POST" || body != "" {
-			switch call.Type {
-			case "REST":
-				effHeaders["Content-Type"] = "application/json; charset=utf-8"
-			case "WWW":
-				effHeaders["Content-Type"] = "application/x-www-form-urlencoded"
-			case "":
-			default:
-				effHeaders["Content-Type"] = call.Type
+		effHeaders := make([]profile.HeaderKV, 0, len(hdrs)+2)
+		hasUA := false
+		hasCT := false
+		for _, kv := range hdrs {
+			if strings.EqualFold(kv.Key, "User-Agent") {
+				hasUA = true
+			}
+			if strings.EqualFold(kv.Key, "Content-Type") {
+				hasCT = true
 			}
 		}
-		for k, v := range hdrs {
-			effHeaders[k] = v
+		if !hasUA {
+			effHeaders = append(effHeaders, profile.HeaderKV{Key: "User-Agent", Value: "hammer/" + version})
 		}
+		if !hasCT && (call.Method == "PATCH" || call.Method == "PUT" || call.Method == "POST" || body != "") {
+			switch call.Type {
+			case "REST":
+				effHeaders = append(effHeaders, profile.HeaderKV{Key: "Content-Type", Value: "application/json; charset=utf-8"})
+			case "WWW":
+				effHeaders = append(effHeaders, profile.HeaderKV{Key: "Content-Type", Value: "application/x-www-form-urlencoded"})
+			case "":
+			default:
+				effHeaders = append(effHeaders, profile.HeaderKV{Key: "Content-Type", Value: call.Type})
+			}
+		}
+		effHeaders = append(effHeaders, hdrs...)
 		pct := 0.0
 		if totalWeight > 0 {
 			pct = (float64(call.Weight) / totalWeight) * 100
@@ -236,13 +292,8 @@ func runDryRun(w io.Writer, prof *profile.Profile, profileLabel, output string) 
 		}
 		fmt.Fprintln(w, po(title, cYelHi, cBold))
 		fmt.Fprintf(w, "  %s %s\n", po(s.Method, cCyan, cBold), s.URL)
-		keys := make([]string, 0, len(s.Headers))
-		for k := range s.Headers {
-			keys = append(keys, k)
-		}
-		sort.Strings(keys)
-		for _, k := range keys {
-			fmt.Fprintf(w, "  %s: %s\n", po(k, cDim), s.Headers[k])
+		for _, kv := range s.Headers {
+			fmt.Fprintf(w, "  %s: %s\n", po(kv.Key, cDim), kv.Value)
 		}
 		if s.Body != "" {
 			fmt.Fprintf(w, "  %s %s\n", po("Body:", cDim), s.Body)
@@ -259,15 +310,25 @@ func run() int {
 		method         string
 		bodyRaw        string
 		contentType    string
+		dataFile       string
+		expectContains string
+		expectNot      string
 		duration       time.Duration
 		warmup         time.Duration
+		rampUp         time.Duration
+		stagesRaw      string
 		drain          time.Duration
 		maxRequests    int64
 		timeout        time.Duration
 		slowThreshold  time.Duration
 		proxy          string
 		insecureTLS    bool
+		http1Only      bool
+		disableKA      bool
 		noRedirect     bool
+		certFile       string
+		keyFile        string
+		caCertFile     string
 		dryRun         bool
 		maxConcurrency int
 		debug          bool
@@ -282,7 +343,7 @@ func run() int {
 		maxP95         time.Duration
 		maxP99         time.Duration
 	)
-	headers := headerFlag{}
+	headers := &headerFlag{}
 
 	flag.Usage = usage
 	flag.IntVar(&rps, "rps", 100, "target requests per second")
@@ -292,8 +353,13 @@ func run() int {
 	flag.StringVar(&bodyRaw, "body", "", "request body for -url mode (templating supported; prefix @path to read from file)")
 	flag.StringVar(&contentType, "content-type", "", "Content-Type for -url mode: REST, WWW, or a raw value")
 	flag.Var(headers, "header", "header as 'Key: Value' (repeatable; templating supported; merged as defaults in -profile mode)")
+	flag.StringVar(&dataFile, "data", "", "CSV file with header row for {{ data \"col\" }} templates")
+	flag.StringVar(&expectContains, "expect-body-contains", "", "fail request if response body does not contain this substring")
+	flag.StringVar(&expectNot, "expect-body-not-contains", "", "fail request if response body contains this substring")
 	flag.DurationVar(&duration, "duration", 0, "total measurement duration to run; 0 means run until -requests or Ctrl+C")
 	flag.DurationVar(&warmup, "warmup", 0, "warmup duration before recording metrics and evaluating SLOs")
+	flag.DurationVar(&rampUp, "ramp-up", 0, "linearly ramp RPS up to -rps over this duration")
+	flag.StringVar(&stagesRaw, "stages", "", "staged RPS schedule, e.g. \"20:10s,50:20s,100:20s\"")
 	flag.DurationVar(&drain, "drain", 0, "graceful drain timeout for in-flight requests after duration/requests completes")
 	flag.Int64Var(&maxRequests, "requests", 0, "stop after dispatching this many measured requests; 0 means unlimited")
 	flag.Int64Var(&maxRequests, "n", 0, "shorthand for -requests")
@@ -301,13 +367,18 @@ func run() int {
 	flag.DurationVar(&slowThreshold, "slow", time.Second, "log + count responses slower than this threshold")
 	flag.StringVar(&proxy, "proxy", "", "HTTP proxy URL (e.g. http://127.0.0.1:8888)")
 	flag.BoolVar(&insecureTLS, "insecure", false, "skip TLS certificate verification")
+	flag.BoolVar(&http1Only, "http1", false, "force HTTP/1.1 (disable HTTP/2)")
+	flag.BoolVar(&disableKA, "disable-keepalive", false, "disable HTTP keep-alive connection reuse")
 	flag.BoolVar(&noRedirect, "no-redirect", false, "do not follow HTTP 3xx redirects")
+	flag.StringVar(&certFile, "cert", "", "client TLS certificate PEM file (mTLS)")
+	flag.StringVar(&keyFile, "key", "", "client TLS private key PEM file (mTLS)")
+	flag.StringVar(&caCertFile, "cacert", "", "custom CA certificate PEM file")
 	flag.BoolVar(&dryRun, "dry-run", false, "validate profile and preview rendered requests without sending traffic")
 	flag.IntVar(&maxConcurrency, "max-concurrency", 0, "cap in-flight requests; 0 means unlimited")
 	flag.BoolVar(&debug, "debug", false, "verbose request/response logging")
 	flag.BoolVar(&quiet, "quiet", false, "suppress the per-second progress monitor and info logs")
 	flag.StringVar(&output, "output", "text", "final report format: text (human) or json (machine-readable, to stdout)")
-	flag.StringVar(&statsAddr, "stats-addr", "", "address to serve a live /stats endpoint on (empty disables it)")
+	flag.StringVar(&statsAddr, "stats-addr", "", "address to serve live /stats and /metrics endpoints on (empty disables)")
 	flag.StringVar(&extraOKList, "ok", "", "extra status codes treated as success (comma-separated, e.g. \"404,409\")")
 	flag.StringVar(&jsonOut, "json-out", "", "also write the structured JSON report to this file path")
 	flag.BoolVar(&showVersion, "version", false, "print version and exit")
@@ -341,8 +412,7 @@ func run() int {
 		fmt.Fprintln(os.Stderr, "Error: -rps must be positive")
 		return exitUsage
 	}
-	interval := time.Second / time.Duration(rps)
-	if interval <= 0 {
+	if time.Second/time.Duration(rps) <= 0 {
 		fmt.Fprintln(os.Stderr, "Error: -rps is too large")
 		return exitUsage
 	}
@@ -352,6 +422,10 @@ func run() int {
 	}
 	if warmup < 0 {
 		fmt.Fprintln(os.Stderr, "Error: -warmup must be non-negative")
+		return exitUsage
+	}
+	if rampUp < 0 {
+		fmt.Fprintln(os.Stderr, "Error: -ramp-up must be non-negative")
 		return exitUsage
 	}
 	if drain < 0 {
@@ -392,6 +466,16 @@ func run() int {
 		return exitUsage
 	}
 
+	stages, err := parseStages(stagesRaw)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "Error: parse -stages: %v\n", err)
+		return exitUsage
+	}
+	if len(stages) > 0 && rampUp > 0 {
+		fmt.Fprintln(os.Stderr, "Error: pass either -stages or -ramp-up, not both")
+		return exitUsage
+	}
+
 	colorErr = colorEnabled(os.Stderr)
 	colorOut = colorEnabled(os.Stdout) && output != "json"
 
@@ -407,14 +491,14 @@ func run() int {
 		return exitSetup
 	}
 
-	// --- Load the traffic profile --------------------------------------
+	// --- Load the traffic profile & optional CSV data pool -------------
 	var (
 		prof         *profile.Profile
 		profileLabel string
 	)
 	switch {
 	case targetURL != "":
-		prof, err = profile.SingleCall(method, targetURL, body, contentType, headers)
+		prof, err = profile.SingleCallWithHeaderList(method, targetURL, body, contentType, headers.List())
 		profileLabel = targetURL
 	case profileFile == "-":
 		prof, err = profile.LoadFromReader(os.Stdin)
@@ -427,18 +511,36 @@ func run() int {
 		fmt.Fprintf(os.Stderr, "Error: load profile: %v\n", err)
 		return exitSetup
 	}
-	if targetURL == "" && len(headers) > 0 {
-		if err := prof.ApplyDefaultHeaders(headers); err != nil {
+	if targetURL == "" && len(headers.List()) > 0 {
+		if err := prof.ApplyDefaultHeaderList(headers.List()); err != nil {
 			fmt.Fprintf(os.Stderr, "Error: apply -header defaults: %v\n", err)
 			return exitSetup
 		}
+	}
+	prof.ApplyDefaultAssertions(expectContains, expectNot)
+	if dataFile != "" {
+		dp, derr := profile.LoadDataCSV(dataFile)
+		if derr != nil {
+			fmt.Fprintf(os.Stderr, "Error: load -data %s: %v\n", dataFile, derr)
+			return exitSetup
+		}
+		prof.SetDataPool(dp)
 	}
 
 	if dryRun {
 		return runDryRun(os.Stdout, prof, profileLabel, output)
 	}
 
-	c, err := newCounter(prof, timeout, slowThreshold, proxy, insecureTLS, debug, extraOK)
+	tOpts := transportOptions{
+		proxyURL:         proxy,
+		insecureTLS:      insecureTLS,
+		http1Only:        http1Only,
+		disableKeepAlive: disableKA,
+		certFile:         certFile,
+		keyFile:          keyFile,
+		caCertFile:       caCertFile,
+	}
+	c, err := newCounterWithOptions(prof, timeout, slowThreshold, tOpts, debug, extraOK)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "Error: init: %v\n", err)
 		return exitSetup
@@ -468,6 +570,11 @@ func run() int {
 		return startTime
 	}
 
+	reportRPS := rps
+	if len(stages) > 0 {
+		reportRPS = stages[len(stages)-1].RPS
+	}
+
 	if statsAddr != "" {
 		ln, err := net.Listen("tcp", statsAddr)
 		if err != nil {
@@ -475,7 +582,8 @@ func run() int {
 			return exitSetup
 		}
 		mux := http.NewServeMux()
-		mux.HandleFunc("/stats", statsHandler(c, getStartTime, rps, profileLabel))
+		mux.HandleFunc("/stats", statsHandler(c, getStartTime, reportRPS, profileLabel))
+		mux.HandleFunc("/metrics", metricsHandler(c))
 		srv := &http.Server{Handler: mux, ReadHeaderTimeout: 5 * time.Second}
 		go func() {
 			if err := srv.Serve(ln); err != nil && !errors.Is(err, http.ErrServerClosed) {
@@ -488,12 +596,9 @@ func run() int {
 			_ = srv.Shutdown(shutdownCtx)
 		}()
 		if !quiet {
-			log.Printf("Stats endpoint: http://%s/stats", ln.Addr().String())
+			log.Printf("Stats endpoint: http://%s/stats (Prometheus: /metrics)", ln.Addr().String())
 		}
 	}
-
-	ticker := time.NewTicker(interval)
-	defer ticker.Stop()
 
 	var sem chan struct{}
 	if maxConcurrency > 0 {
@@ -501,49 +606,42 @@ func run() int {
 	}
 	var wg sync.WaitGroup
 
-	launch := func(record bool) bool {
-		if sem != nil {
-			select {
-			case sem <- struct{}{}:
-			case <-dispatchCtx.Done():
-				return false
-			}
-		}
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
+	makeLauncher := func(loopCtx context.Context, record bool) func() bool {
+		return func() bool {
 			if sem != nil {
-				defer func() { <-sem }()
+				select {
+				case sem <- struct{}{}:
+				case <-loopCtx.Done():
+					return false
+				}
 			}
-			c.hammerRequest(reqCtx, record)
-		}()
-		return true
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				if sem != nil {
+					defer func() { <-sem }()
+				}
+				c.hammerRequest(reqCtx, record)
+			}()
+			return true
+		}
 	}
 
 	// --- Optional warmup phase (unrecorded traffic) --------------------
 	if warmup > 0 {
+		warmRPS := rps
+		if len(stages) > 0 {
+			warmRPS = stages[0].RPS
+		}
 		if !quiet {
 			log.Printf("Warming up @ %s for %s (target=%s)",
-				pe(fmt.Sprintf("%d rps", rps), cOrange, cBold),
+				pe(fmt.Sprintf("%d rps", warmRPS), cOrange, cBold),
 				warmup,
 				pe(profileLabel, cDim))
 		}
-		warmTimer := time.NewTimer(warmup)
-	WARMUP:
-		for {
-			select {
-			case <-parentCtx.Done():
-				warmTimer.Stop()
-				break WARMUP
-			case <-warmTimer.C:
-				break WARMUP
-			case <-ticker.C:
-				if !launch(false) {
-					break WARMUP
-				}
-			}
-		}
-		warmTimer.Stop()
+		warmCtx, warmCancel := context.WithTimeout(parentCtx, warmup)
+		runPacedLoop(warmCtx, rateSchedule{targetRPS: warmRPS}, 0, makeLauncher(warmCtx, false))
+		warmCancel()
 	}
 
 	// --- Measurement phase ---------------------------------------------
@@ -551,8 +649,17 @@ func run() int {
 	startTime = time.Now()
 	startMu.Unlock()
 
-	if duration > 0 && parentCtx.Err() == nil {
-		t := time.AfterFunc(duration, dispatchCancel)
+	sched := rateSchedule{
+		targetRPS: rps,
+		rampUp:    rampUp,
+		stages:    stages,
+	}
+	effectiveDur := duration
+	if len(stages) > 0 && (effectiveDur == 0 || sched.totalStageDuration() < effectiveDur) {
+		effectiveDur = sched.totalStageDuration()
+	}
+	if effectiveDur > 0 && parentCtx.Err() == nil {
+		t := time.AfterFunc(effectiveDur, dispatchCancel)
 		defer t.Stop()
 	}
 
@@ -561,17 +668,23 @@ func run() int {
 	var monWg sync.WaitGroup
 	monitorDone := make(chan struct{})
 	if !quiet {
+		rateLabel := fmt.Sprintf("%d rps", rps)
+		if len(stages) > 0 {
+			rateLabel = fmt.Sprintf("staged (%s)", stagesRaw)
+		} else if rampUp > 0 {
+			rateLabel = fmt.Sprintf("ramp-up -> %d rps over %s", rps, rampUp)
+		}
 		durLabel := "until interrupted"
 		switch {
-		case duration > 0 && maxRequests > 0:
-			durLabel = fmt.Sprintf("for %s or %d requests", duration, maxRequests)
-		case duration > 0:
-			durLabel = "for " + duration.String()
+		case effectiveDur > 0 && maxRequests > 0:
+			durLabel = fmt.Sprintf("for %s or %d requests", effectiveDur, maxRequests)
+		case effectiveDur > 0:
+			durLabel = "for " + effectiveDur.String()
 		case maxRequests > 0:
 			durLabel = fmt.Sprintf("for %d requests", maxRequests)
 		}
 		log.Printf("Hammering @ %s %s (timeout=%s, target=%s)",
-			pe(fmt.Sprintf("%d rps", rps), cOrange, cBold),
+			pe(rateLabel, cOrange, cBold),
 			durLabel,
 			pe(timeout.String(), cDim),
 			pe(profileLabel, cDim))
@@ -592,28 +705,7 @@ func run() int {
 		}()
 	}
 
-	var dispatched int64
-	stoppedByRequests := false
-
-LOOP:
-	for {
-		select {
-		case <-dispatchCtx.Done():
-			break LOOP
-		case <-ticker.C:
-			if !launch(true) {
-				break LOOP
-			}
-			if maxRequests > 0 {
-				dispatched++
-				if dispatched >= maxRequests {
-					stoppedByRequests = true
-					dispatchCancel()
-					break LOOP
-				}
-			}
-		}
-	}
+	_, stoppedByRequests := runPacedLoop(dispatchCtx, sched, maxRequests, makeLauncher(dispatchCtx, true))
 
 	// --- Shutdown / drain ----------------------------------------------
 	waitAll := func() <-chan struct{} {
@@ -627,7 +719,6 @@ LOOP:
 
 	switch {
 	case parentCtx.Err() != nil:
-		// Interrupted via SIGINT/SIGTERM: cancel immediately.
 		reqCancel()
 		wg.Wait()
 	case drain > 0:
@@ -647,8 +738,6 @@ LOOP:
 		}
 		drainTimer.Stop()
 	case stoppedByRequests:
-		// Completed -requests target: let the dispatched requests finish naturally
-		// (bounded by per-request -timeout and SIGINT).
 		allDone := waitAll()
 		select {
 		case <-allDone:
@@ -657,7 +746,6 @@ LOOP:
 			<-allDone
 		}
 	default:
-		// Default -duration stop with no -drain: cancel in-flight requests immediately.
 		reqCancel()
 		wg.Wait()
 	}
@@ -670,9 +758,7 @@ LOOP:
 		log.Println(pe("Stopping...", cDim))
 	}
 
-	// Build the report once; render it as text or JSON, and reuse it for
-	// both the optional -json-out file and the SLO checks / exit code.
-	r := c.buildJSONReport(getStartTime(), endTime, rps, profileLabel)
+	r := c.buildJSONReport(getStartTime(), endTime, reportRPS, profileLabel)
 	checks := thr.evaluate(r)
 	r.Checks = checks
 

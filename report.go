@@ -6,26 +6,17 @@ import (
 	"io"
 	"net/http"
 	"os"
-	"sort"
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/chenchaoyi/hammer/internal/hist"
 )
 
 // percentile returns the q-th percentile (q in [0, 1]) from an already-sorted
 // slice using the nearest-rank method. Returns 0 if the slice is empty.
 func percentile(sorted []float64, q float64) float64 {
-	if len(sorted) == 0 {
-		return 0
-	}
-	if q < 0 {
-		q = 0
-	}
-	if q > 1 {
-		q = 1
-	}
-	idx := int(q * float64(len(sorted)-1))
-	return sorted[idx]
+	return hist.ExactPercentile(sorted, q)
 }
 
 func (c *Counter) statusBreakdown() string {
@@ -105,8 +96,7 @@ func (c *Counter) report(w io.Writer, checks *ChecksReport) {
 }
 
 // renderTextReport formats an already-built JSONReport as human-readable text.
-// Rendering from the same snapshot guarantees stdout and -json-out agree and
-// avoids sorting the latency slice twice.
+// Rendering from the same snapshot guarantees stdout and -json-out agree.
 func renderTextReport(w io.Writer, r *JSONReport, slowThreshold time.Duration) {
 	fmt.Fprintln(w)
 	fmt.Fprintln(w, po("=== Summary ===", cOrange, cBold))
@@ -136,6 +126,10 @@ func renderTextReport(w io.Writer, r *JSONReport, slowThreshold time.Duration) {
 	}
 	fmt.Fprintf(w, "%s     %s  (> %s)\n",
 		po("Slow:", cDim), po(strconv.FormatInt(r.Slow, 10), slowColor), slowThreshold)
+	if r.BytesReceived > 0 && r.DurationSec > 0 {
+		fmt.Fprintf(w, "%s %s  (%.2f MB/s)\n",
+			po("Data in:", cDim), po(formatBytes(r.BytesReceived), cFg), r.ThroughputMBps)
+	}
 
 	fmt.Fprintln(w)
 	fmt.Fprintln(w, po("Status codes:", cYelHi, cBold))
@@ -188,8 +182,58 @@ func renderTextReport(w io.Writer, r *JSONReport, slowThreshold time.Duration) {
 		po(fmt.Sprintf("%.2f", r.LatencyMs.P99), cFg, cBold),
 		po(fmt.Sprintf("%.2f", r.LatencyMs.Max), cFg, cBold))
 
+	if r.TimingMs != nil && (r.TimingMs.TTFBAvgMs > 0 || r.TimingMs.ConnAvgMs > 0 || r.TimingMs.TransferAvgMs > 0) {
+		fmt.Fprintf(w, "%s  dns=%.2f  conn=%.2f  tls=%.2f  ttfb=%.2f  transfer=%.2f  (reused=%d)\n",
+			po("Timing (avg ms):", cDim),
+			r.TimingMs.DNSAvgMs, r.TimingMs.ConnAvgMs, r.TimingMs.TLSAvgMs,
+			r.TimingMs.TTFBAvgMs, r.TimingMs.TransferAvgMs, r.TimingMs.ReusedConns)
+	}
+
+	// Render a compact ASCII latency histogram only in interactive TTY mode so
+	// plain piped/captured output stays minimal and byte-stable.
+	if colorOut && len(r.latencyBins) > 1 {
+		renderLatencyHistogram(w, r.latencyBins)
+	}
+
 	printPerCall(w, r.PerCall)
 	printChecks(w, r.Checks)
+}
+
+func renderLatencyHistogram(w io.Writer, bins []hist.Bin) {
+	var maxCount int64
+	for _, b := range bins {
+		if b.Count > maxCount {
+			maxCount = b.Count
+		}
+	}
+	if maxCount == 0 {
+		return
+	}
+	const maxWidth = 32
+	fmt.Fprintln(w)
+	fmt.Fprintln(w, po("Latency distribution:", cDim))
+	for _, b := range bins {
+		width := int((b.Count * maxWidth) / maxCount)
+		if b.Count > 0 && width == 0 {
+			width = 1
+		}
+		bar := strings.Repeat("█", width)
+		fmt.Fprintf(w, "  %7.2f - %7.2f ms  %-32s %d\n",
+			b.LowMs, b.HighMs, po(bar, cCyan), b.Count)
+	}
+}
+
+func formatBytes(n int64) string {
+	switch {
+	case n >= 1<<30:
+		return fmt.Sprintf("%.2f GiB", float64(n)/(1<<30))
+	case n >= 1<<20:
+		return fmt.Sprintf("%.2f MiB", float64(n)/(1<<20))
+	case n >= 1<<10:
+		return fmt.Sprintf("%.2f KiB", float64(n)/(1<<10))
+	default:
+		return fmt.Sprintf("%d B", n)
+	}
 }
 
 func printPerCall(w io.Writer, calls []CallReport) {
@@ -252,7 +296,7 @@ func printChecks(w io.Writer, checks *ChecksReport) {
 // --- JSON report --------------------------------------------------------
 
 type LatencyReport struct {
-	Samples int     `json:"samples"`
+	Samples int64   `json:"samples"`
 	Min     float64 `json:"min"`
 	Mean    float64 `json:"mean"`
 	P50     float64 `json:"p50"`
@@ -260,6 +304,16 @@ type LatencyReport struct {
 	P95     float64 `json:"p95"`
 	P99     float64 `json:"p99"`
 	Max     float64 `json:"max"`
+}
+
+// TimingReport breaks down average HTTP request phases collected via httptrace.
+type TimingReport struct {
+	DNSAvgMs      float64 `json:"dns_avg_ms"`
+	ConnAvgMs     float64 `json:"conn_avg_ms"`
+	TLSAvgMs      float64 `json:"tls_avg_ms"`
+	TTFBAvgMs     float64 `json:"ttfb_avg_ms"`
+	TransferAvgMs float64 `json:"transfer_avg_ms"`
+	ReusedConns   int64   `json:"reused_conns"`
 }
 
 type StatusBucket struct {
@@ -315,35 +369,40 @@ type JSONReport struct {
 	Slow             int64          `json:"slow"`
 	ErrorRate        float64        `json:"error_rate"`
 	SlowThresholdSec float64        `json:"slow_threshold_sec"`
+	BytesSent        int64          `json:"bytes_sent,omitempty"`
+	BytesReceived    int64          `json:"bytes_received,omitempty"`
+	ThroughputMBps   float64        `json:"throughput_mb_per_sec,omitempty"`
 	StatusCodes      []StatusBucket `json:"status_codes"`
 	NetworkErrors    []NetErrBucket `json:"network_errors"`
 	ErrorSamples     []ErrorSample  `json:"error_samples,omitempty"`
 	LatencyMs        LatencyReport  `json:"latency_ms"`
+	TimingMs         *TimingReport  `json:"timing_ms,omitempty"`
 	PerCall          []CallReport   `json:"per_call"`
 	Checks           *ChecksReport  `json:"checks,omitempty"`
+
+	latencyBins []hist.Bin
+}
+
+func avgMs(ns, count int64) float64 {
+	if count <= 0 {
+		return 0
+	}
+	return float64(ns) / float64(count) / float64(time.Millisecond)
 }
 
 func (c *Counter) buildJSONReport(start, end time.Time, rps int, profilePath string) *JSONReport {
-	c.latMu.Lock()
-	samples := append([]float64(nil), c.latMs...)
-	c.latMu.Unlock()
-	sort.Float64s(samples)
-
+	snap := c.latency.Snapshot()
 	var lat LatencyReport
-	if n := len(samples); n > 0 {
-		var sum float64
-		for _, v := range samples {
-			sum += v
-		}
+	if snap.Count > 0 {
 		lat = LatencyReport{
-			Samples: n,
-			Min:     samples[0],
-			Mean:    sum / float64(n),
-			P50:     percentile(samples, 0.50),
-			P90:     percentile(samples, 0.90),
-			P95:     percentile(samples, 0.95),
-			P99:     percentile(samples, 0.99),
-			Max:     samples[n-1],
+			Samples: snap.Count,
+			Min:     snap.Min,
+			Mean:    snap.Mean,
+			P50:     snap.P50,
+			P90:     snap.P90,
+			P95:     snap.P95,
+			P99:     snap.P99,
+			Max:     snap.Max,
 		}
 	}
 
@@ -376,11 +435,10 @@ func (c *Counter) buildJSONReport(start, end time.Time, rps int, profilePath str
 			Errors:   pc.Errors(),
 			AvgRTSec: avg,
 		}
-		if callLats := pc.LatenciesMs(); len(callLats) > 0 {
-			sort.Float64s(callLats)
-			cr.P50Ms = percentile(callLats, 0.50)
-			cr.P95Ms = percentile(callLats, 0.95)
-			cr.P99Ms = percentile(callLats, 0.99)
+		if cs := pc.LatencySnapshot(); cs.Count > 0 {
+			cr.P50Ms = cs.P50
+			cr.P95Ms = cs.P95
+			cr.P99Ms = cs.P99
 		}
 		calls = append(calls, cr)
 	}
@@ -391,6 +449,24 @@ func (c *Counter) buildJSONReport(start, end time.Time, rps int, profilePath str
 	achieved := 0.0
 	if durSec > 0 {
 		achieved = float64(received) / durSec
+	}
+	bytesRecv := c.bytesRecv.Load()
+	bytesSent := c.bytesSent.Load()
+	mbps := 0.0
+	if durSec > 0 && bytesRecv > 0 {
+		mbps = float64(bytesRecv) / (1024 * 1024) / durSec
+	}
+
+	var timing *TimingReport
+	if c.ttfbCount.Load() > 0 || c.connCount.Load() > 0 || c.dnsCount.Load() > 0 || c.transferCount.Load() > 0 {
+		timing = &TimingReport{
+			DNSAvgMs:      avgMs(c.dnsNs.Load(), c.dnsCount.Load()),
+			ConnAvgMs:     avgMs(c.connNs.Load(), c.connCount.Load()),
+			TLSAvgMs:      avgMs(c.tlsNs.Load(), c.tlsCount.Load()),
+			TTFBAvgMs:     avgMs(c.ttfbNs.Load(), c.ttfbCount.Load()),
+			TransferAvgMs: avgMs(c.transferNs.Load(), c.transferCount.Load()),
+			ReusedConns:   c.reusedConns.Load(),
+		}
 	}
 
 	return &JSONReport{
@@ -407,11 +483,16 @@ func (c *Counter) buildJSONReport(start, end time.Time, rps int, profilePath str
 		Slow:             c.slowCount.Load(),
 		ErrorRate:        errorRate(received, errs),
 		SlowThresholdSec: c.slowThreshold.Seconds(),
+		BytesSent:        bytesSent,
+		BytesReceived:    bytesRecv,
+		ThroughputMBps:   mbps,
 		StatusCodes:      statuses,
 		NetworkErrors:    netErrs,
 		ErrorSamples:     c.errorSamplesSnapshot(),
 		LatencyMs:        lat,
+		TimingMs:         timing,
 		PerCall:          calls,
+		latencyBins:      snap.Bins,
 	}
 }
 
@@ -453,12 +534,61 @@ func statsHandler(c *Counter, startTime func() time.Time, rps int, profileLabel 
 			return
 		}
 		w.Header().Set("Content-Type", "text/plain; charset=utf-8")
-		fmt.Fprintf(w, "Sent: %d\nReceived: %d\nErrors: %d\nCanceled: %d\n",
-			c.sentCount.Load(), c.recvCount.Load(), c.errCount.Load(), c.canceledCount.Load())
+		fmt.Fprintf(w, "Sent: %d\nReceived: %d\nErrors: %d\nCanceled: %d\nBytesReceived: %d\n",
+			c.sentCount.Load(), c.recvCount.Load(), c.errCount.Load(), c.canceledCount.Load(), c.bytesRecv.Load())
 		fmt.Fprintf(w, "\nStatus codes:\n%s", c.statusBreakdownPlain())
 		if netErrs := c.netErrBreakdownPlain(); netErrs != "" {
 			fmt.Fprintf(w, "\nNetwork errors:\n%s", netErrs)
 		}
 		fmt.Fprintf(w, "\n==========\n%s", c.profile.Print())
+	}
+}
+
+// metricsHandler serves Prometheus text exposition format on /metrics.
+func metricsHandler(c *Counter) http.HandlerFunc {
+	return func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "text/plain; version=0.0.4; charset=utf-8")
+		fmt.Fprintf(w, "# HELP hammer_requests_sent_total Total HTTP requests dispatched.\n")
+		fmt.Fprintf(w, "# TYPE hammer_requests_sent_total counter\n")
+		fmt.Fprintf(w, "hammer_requests_sent_total %d\n", c.sentCount.Load())
+
+		fmt.Fprintf(w, "# HELP hammer_requests_received_total Total successful HTTP responses.\n")
+		fmt.Fprintf(w, "# TYPE hammer_requests_received_total counter\n")
+		fmt.Fprintf(w, "hammer_requests_received_total %d\n", c.recvCount.Load())
+
+		fmt.Fprintf(w, "# HELP hammer_requests_errors_total Total failed requests.\n")
+		fmt.Fprintf(w, "# TYPE hammer_requests_errors_total counter\n")
+		fmt.Fprintf(w, "hammer_requests_errors_total %d\n", c.errCount.Load())
+
+		fmt.Fprintf(w, "# HELP hammer_requests_canceled_total Total requests canceled at shutdown.\n")
+		fmt.Fprintf(w, "# TYPE hammer_requests_canceled_total counter\n")
+		fmt.Fprintf(w, "hammer_requests_canceled_total %d\n", c.canceledCount.Load())
+
+		fmt.Fprintf(w, "# HELP hammer_bytes_received_total Total response body bytes received.\n")
+		fmt.Fprintf(w, "# TYPE hammer_bytes_received_total counter\n")
+		fmt.Fprintf(w, "hammer_bytes_received_total %d\n", c.bytesRecv.Load())
+
+		fmt.Fprintf(w, "# HELP hammer_bytes_sent_total Total request body bytes sent.\n")
+		fmt.Fprintf(w, "# TYPE hammer_bytes_sent_total counter\n")
+		fmt.Fprintf(w, "hammer_bytes_sent_total %d\n", c.bytesSent.Load())
+
+		fmt.Fprintf(w, "# HELP hammer_status_code_total Responses by HTTP status code.\n")
+		fmt.Fprintf(w, "# TYPE hammer_status_code_total counter\n")
+		for sc := 100; sc < len(c.statusCounts); sc++ {
+			if n := c.statusCounts[sc].Load(); n > 0 {
+				fmt.Fprintf(w, "hammer_status_code_total{code=\"%d\"} %d\n", sc, n)
+			}
+		}
+
+		snap := c.latency.Snapshot()
+		if snap.Count > 0 {
+			fmt.Fprintf(w, "# HELP hammer_latency_ms Response latency summary in milliseconds.\n")
+			fmt.Fprintf(w, "# TYPE hammer_latency_ms summary\n")
+			fmt.Fprintf(w, "hammer_latency_ms{quantile=\"0.5\"} %.4f\n", snap.P50)
+			fmt.Fprintf(w, "hammer_latency_ms{quantile=\"0.9\"} %.4f\n", snap.P90)
+			fmt.Fprintf(w, "hammer_latency_ms{quantile=\"0.95\"} %.4f\n", snap.P95)
+			fmt.Fprintf(w, "hammer_latency_ms{quantile=\"0.99\"} %.4f\n", snap.P99)
+			fmt.Fprintf(w, "hammer_latency_ms_count %d\n", snap.Count)
+		}
 	}
 }

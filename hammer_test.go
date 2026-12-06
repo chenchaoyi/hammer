@@ -95,7 +95,7 @@ func populatedReportCounter(t *testing.T) *Counter {
 	c.statusCounts[404].Store(1)
 	c.statusCounts[500].Store(1)
 	c.netErrCounts[netErrTimeout].Store(1)
-	c.latMs = []float64{10, 20, 30}
+	c.latency.RecordAll([]float64{10, 20, 30})
 	return c
 }
 
@@ -283,8 +283,8 @@ func TestHammer_successCountsAndRecordsLatency(t *testing.T) {
 	if hits.Load() != 1 {
 		t.Errorf("server hits=%d, want 1", hits.Load())
 	}
-	if len(c.latMs) != 1 {
-		t.Errorf("latency samples=%d, want 1", len(c.latMs))
+	if c.latency.Count() != 1 {
+		t.Errorf("latency samples=%d, want 1", c.latency.Count())
 	}
 }
 
@@ -729,24 +729,28 @@ func TestParseExtraOKCodes(t *testing.T) {
 }
 
 func TestHeaderFlag(t *testing.T) {
-	h := headerFlag{}
-	for _, in := range []string{"Authorization: Bearer t", "X-Trace:abc", "Empty-Val:"} {
+	h := &headerFlag{}
+	for _, in := range []string{"Authorization: Bearer t", "X-Trace:abc", "Empty-Val:", "X-Tag: a", "X-Tag: b"} {
 		if err := h.Set(in); err != nil {
 			t.Fatalf("Set(%q): %v", in, err)
 		}
 	}
-	if h["Authorization"] != "Bearer t" {
-		t.Errorf("Authorization=%q", h["Authorization"])
+	list := h.List()
+	if len(list) != 5 {
+		t.Fatalf("len(list) = %d; want 5", len(list))
 	}
-	if h["X-Trace"] != "abc" {
-		t.Errorf("X-Trace=%q", h["X-Trace"])
+	if list[0].Key != "Authorization" || list[0].Value != "Bearer t" {
+		t.Errorf("list[0] = %+v", list[0])
 	}
-	if v, ok := h["Empty-Val"]; !ok || v != "" {
-		t.Errorf("Empty-Val=%q ok=%v, want empty present", v, ok)
+	if list[2].Key != "Empty-Val" || list[2].Value != "" {
+		t.Errorf("list[2] = %+v", list[2])
+	}
+	if list[3].Value != "a" || list[4].Value != "b" {
+		t.Errorf("multi-value headers lost: %+v", list[3:])
 	}
 	// Malformed inputs are rejected.
 	for _, bad := range []string{"no-colon", ": novalue"} {
-		if err := (headerFlag{}).Set(bad); err == nil {
+		if err := (&headerFlag{}).Set(bad); err == nil {
 			t.Errorf("Set(%q) should fail", bad)
 		}
 	}
@@ -1007,6 +1011,116 @@ func TestResolveBody(t *testing.T) {
 	}
 	if _, err := resolveBody("@" + filepath.Join(dir, "nope.json")); err == nil {
 		t.Error("expected error for missing @file")
+	}
+}
+
+func TestHammer_bodyAssertionsAndBytesAndTiming(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/ok" {
+			io.WriteString(w, `{"code":0,"status":"ok"}`)
+			return
+		}
+		io.WriteString(w, `{"code":5001,"error":"rate limited"}`)
+	}))
+	defer srv.Close()
+
+	// Passing assertion
+	profOK, err := profile.SingleCall("GET", srv.URL+"/ok", "", "", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	profOK.ApplyDefaultAssertions(`"code":0`, `"error"`)
+	cOK := newTestCounter(t, profOK, time.Second, time.Second)
+	cOK.hammer(context.Background())
+	repOK := cOK.buildJSONReport(time.Now().Add(-time.Second), time.Now(), 10, "ok")
+	if repOK.Received != 1 || repOK.Errors != 0 {
+		t.Errorf("expected passing assertion: recv=%d errs=%d", repOK.Received, repOK.Errors)
+	}
+	if repOK.BytesReceived != int64(len(`{"code":0,"status":"ok"}`)) {
+		t.Errorf("BytesReceived = %d", repOK.BytesReceived)
+	}
+	if repOK.TimingMs == nil {
+		t.Error("expected TimingMs to be populated from httptrace")
+	}
+
+	// Failing assertion (HTTP 200 but business error in body)
+	profFail, err := profile.SingleCall("GET", srv.URL+"/fail", "", "", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	profFail.ApplyDefaultAssertions(`"code":0`, "")
+	cFail := newTestCounter(t, profFail, time.Second, time.Second)
+	cFail.hammer(context.Background())
+	if cFail.recvCount.Load() != 0 || cFail.errCount.Load() != 1 || cFail.netErrCounts[netErrAssertion].Load() != 1 {
+		t.Errorf("expected assertion failure: recv=%d err=%d assertion=%d",
+			cFail.recvCount.Load(), cFail.errCount.Load(), cFail.netErrCounts[netErrAssertion].Load())
+	}
+	if len(cFail.errorSamplesSnapshot()) == 0 {
+		t.Error("expected error sample recorded for assertion failure")
+	}
+}
+
+func TestHammer_multiValueHeadersAndProtocolOptions(t *testing.T) {
+	var gotTags []string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gotTags = append([]string(nil), r.Header.Values("X-Tag")...)
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer srv.Close()
+
+	prof, err := profile.SingleCallWithHeaderList("GET", srv.URL, "", "", []profile.HeaderKV{
+		{Key: "X-Tag", Value: "alpha"},
+		{Key: "X-Tag", Value: "beta"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	c, err := newCounterWithOptions(prof, time.Second, time.Second, transportOptions{
+		http1Only:        true,
+		disableKeepAlive: true,
+	}, false, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tr := c.client.Transport.(*http.Transport)
+	if tr.ForceAttemptHTTP2 || !tr.DisableKeepAlives {
+		t.Errorf("transport opts not applied: H2=%v DisableKA=%v", tr.ForceAttemptHTTP2, tr.DisableKeepAlives)
+	}
+	c.hammer(context.Background())
+	if strings.Join(gotTags, ",") != "alpha,beta" {
+		t.Errorf("X-Tag values = %v; want [alpha beta]", gotTags)
+	}
+
+	// Partial mTLS flags fail clearly.
+	if _, err := newCounterWithOptions(prof, time.Second, time.Second, transportOptions{certFile: "only-cert.pem"}, false, nil); err == nil {
+		t.Error("expected error when -cert set without -key")
+	}
+}
+
+func TestMetricsHandler_prometheusFormat(t *testing.T) {
+	c := populatedReportCounter(t)
+	rec := httptest.NewRecorder()
+	metricsHandler(c).ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/metrics", nil))
+	body := rec.Body.String()
+	for _, want := range []string{
+		"hammer_requests_sent_total 5",
+		"hammer_requests_received_total 3",
+		`hammer_status_code_total{code="200"} 3`,
+		`hammer_latency_ms{quantile="0.99"}`,
+	} {
+		if !strings.Contains(body, want) {
+			t.Errorf("/metrics missing %q:\n%s", want, body)
+		}
+	}
+}
+
+func TestRenderLatencyHistogram(t *testing.T) {
+	c := populatedReportCounter(t)
+	var buf bytes.Buffer
+	withColorState(t, true, false)
+	c.report(&buf, nil)
+	if !strings.Contains(stripANSI(buf.String()), "Latency distribution:") {
+		t.Errorf("expected TTY ASCII histogram in color report:\n%s", stripANSI(buf.String()))
 	}
 }
 
