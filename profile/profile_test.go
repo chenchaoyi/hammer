@@ -465,3 +465,78 @@ func TestCall_RenderInvalidRandArgsReturnErrorInsteadOfPanic(t *testing.T) {
 		}
 	}
 }
+
+func TestTemplates_envAndSeq(t *testing.T) {
+	t.Setenv("HAMMER_TEST_TOKEN", "secret-42")
+	prof, err := SingleCall("GET", "http://x/items/{{ seq }}", "", "", map[string]string{
+		"Authorization": "Bearer {{ env \"HAMMER_TEST_TOKEN\" }}",
+	})
+	if err != nil {
+		t.Fatalf("SingleCall: %v", err)
+	}
+	c := prof.NextCall()
+	u1, _, err := c.Render()
+	if err != nil {
+		t.Fatalf("Render 1: %v", err)
+	}
+	u2, _, err := c.Render()
+	if err != nil {
+		t.Fatalf("Render 2: %v", err)
+	}
+	if u1 == u2 || !strings.HasPrefix(u1, "http://x/items/") || !strings.HasPrefix(u2, "http://x/items/") {
+		t.Errorf("expected distinct monotonic seq URLs, got %q and %q", u1, u2)
+	}
+	hdrs, err := c.RenderHeaders()
+	if err != nil {
+		t.Fatalf("RenderHeaders: %v", err)
+	}
+	if hdrs["Authorization"] != "Bearer secret-42" {
+		t.Errorf("Authorization = %q; want Bearer secret-42", hdrs["Authorization"])
+	}
+}
+
+func TestProfile_nameErrorsLatenciesAndDefaultHeaders(t *testing.T) {
+	prof, err := LoadFromReader(strings.NewReader(`[
+		{"Name":"get-users","Weight":3,"Method":"GET","URL":"http://x/users","Headers":{"authorization":"Bearer per-call"}},
+		{"Name":"create-user","Weight":1,"Method":"POST","URL":"http://x/users","Body":"{}"}
+	]`))
+	if err != nil {
+		t.Fatalf("LoadFromReader: %v", err)
+	}
+	if prof.TotalWeight() != 4 {
+		t.Errorf("TotalWeight = %v; want 4", prof.TotalWeight())
+	}
+	if err := prof.ApplyDefaultHeaders(map[string]string{
+		"Authorization": "Bearer global",
+		"X-Trace":       "{{ uuid }}",
+	}); err != nil {
+		t.Fatalf("ApplyDefaultHeaders: %v", err)
+	}
+	h0, err := prof.Calls()[0].RenderHeaders()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if h0["authorization"] != "Bearer per-call" {
+		t.Errorf("per-call header was overwritten: %v", h0)
+	}
+	if h0["X-Trace"] == "" || strings.Contains(h0["X-Trace"], "{{") {
+		t.Errorf("default templated header not expanded on call 0: %v", h0)
+	}
+	h1, err := prof.Calls()[1].RenderHeaders()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if h1["Authorization"] != "Bearer global" {
+		t.Errorf("global default header missing on call 1: %v", h1)
+	}
+
+	c := prof.Calls()[0]
+	c.Record(10_000_000)
+	c.RecordError()
+	if c.Count() != 1 || c.Errors() != 1 || len(c.LatenciesMs()) != 1 {
+		t.Errorf("unexpected call stats: count=%d errs=%d lats=%v", c.Count(), c.Errors(), c.LatenciesMs())
+	}
+	if s := c.String(); !strings.Contains(s, "get-users") || !strings.Contains(s, "Errors: 1") {
+		t.Errorf("String missing name or errors: %q", s)
+	}
+}

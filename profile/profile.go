@@ -9,13 +9,20 @@ import (
 	"math/rand/v2"
 	"os"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"text/template"
 	"time"
 )
 
+// seqCounter backs the {{ seq }} template helper across requests.
+var seqCounter atomic.Int64
+
 // Call describes one weighted HTTP call in a traffic profile.
 type Call struct {
+	// Name is an optional human/agent-friendly label for this endpoint
+	// (e.g. "create-order"), shown in per-call reports when set.
+	Name   string  `json:"Name,omitempty"`
 	Weight float32 `json:"Weight"`
 	Method string  `json:"Method"`
 	URL    string  `json:"URL"`
@@ -35,19 +42,44 @@ type Call struct {
 	headerTmpls  map[string]*template.Template // nil when no header value has {{ }}
 
 	count       atomic.Int64
+	errCount    atomic.Int64
 	totalTimeNs atomic.Int64
+
+	latMu sync.Mutex
+	latMs []float64
 }
 
 func (c *Call) Record(d int64) {
 	c.count.Add(1)
 	c.totalTimeNs.Add(d)
+	ms := float64(d) / float64(time.Millisecond)
+	c.latMu.Lock()
+	c.latMs = append(c.latMs, ms)
+	c.latMu.Unlock()
+}
+
+// RecordError records a failed request (network error or non-OK status) for
+// this call.
+func (c *Call) RecordError() {
+	c.errCount.Add(1)
 }
 
 // Count returns the number of successful requests recorded for this call.
 func (c *Call) Count() int64 { return c.count.Load() }
 
+// Errors returns the number of failed requests recorded for this call.
+func (c *Call) Errors() int64 { return c.errCount.Load() }
+
 // TotalTimeNs returns the cumulative response time of successful requests.
 func (c *Call) TotalTimeNs() int64 { return c.totalTimeNs.Load() }
+
+// LatenciesMs returns a snapshot copy of successful response latencies (ms).
+func (c *Call) LatenciesMs() []float64 {
+	c.latMu.Lock()
+	out := append([]float64(nil), c.latMs...)
+	c.latMu.Unlock()
+	return out
+}
 
 // Render returns the URL and body to use for one request, expanding any
 // {{ }} placeholders. When the call has no templates both fields are
@@ -95,11 +127,19 @@ func (c *Call) RenderHeaders() (map[string]string, error) {
 
 func (c *Call) String() string {
 	n := c.count.Load()
+	errs := c.errCount.Load()
 	avg := 0.0
 	if n > 0 {
 		avg = float64(c.totalTimeNs.Load()) / float64(n) / 1e9
 	}
-	return fmt.Sprintf("API: %s %s\nTotal Call: %d\nAvg RT: %.4fs", c.Method, c.URL, n, avg)
+	label := fmt.Sprintf("%s %s", c.Method, c.URL)
+	if c.Name != "" {
+		label = fmt.Sprintf("%s (%s)", c.Name, label)
+	}
+	if errs > 0 {
+		return fmt.Sprintf("API: %s\nTotal Call: %d  Errors: %d\nAvg RT: %.4fs", label, n, errs, avg)
+	}
+	return fmt.Sprintf("API: %s\nTotal Call: %d\nAvg RT: %.4fs", label, n, avg)
 }
 
 // Profile is a weighted set of Calls.
@@ -112,6 +152,48 @@ type Profile struct {
 // slice and its elements live for the lifetime of the Profile; callers
 // must not mutate them.
 func (p *Profile) Calls() []*Call { return p.calls }
+
+// TotalWeight returns the sum of all call weights in the profile.
+func (p *Profile) TotalWeight() float32 { return p.totalWeight }
+
+// ApplyDefaultHeaders merges default headers (e.g. CLI -header flags) onto
+// every call in the profile. Per-call headers take precedence (case-insensitive).
+func (p *Profile) ApplyDefaultHeaders(defaults map[string]string) error {
+	if len(defaults) == 0 {
+		return nil
+	}
+	for _, c := range p.calls {
+		for k, v := range defaults {
+			if hasHeaderCaseInsensitive(c.Headers, k) {
+				continue
+			}
+			t, err := compileTemplate("header:"+k, v)
+			if err != nil {
+				return fmt.Errorf("header %q template for %s %s: %w", k, c.Method, c.URL, err)
+			}
+			if c.Headers == nil {
+				c.Headers = make(map[string]string)
+			}
+			c.Headers[k] = v
+			if t != nil {
+				if c.headerTmpls == nil {
+					c.headerTmpls = make(map[string]*template.Template)
+				}
+				c.headerTmpls[k] = t
+			}
+		}
+	}
+	return nil
+}
+
+func hasHeaderCaseInsensitive(hdrs map[string]string, key string) bool {
+	for k := range hdrs {
+		if strings.EqualFold(k, key) {
+			return true
+		}
+	}
+	return false
+}
 
 // LoadFromFile parses a traffic profile from a file containing a stream of
 // JSON-encoded Call objects (one after another, optionally separated by
@@ -229,6 +311,7 @@ func SingleCall(method, url, body, ctype string, headers map[string]string) (*Pr
 // add normalizes, validates, compiles templates for, and appends a single
 // Call, accumulating its weight. It is the shared core of every loader.
 func (p *Profile) add(c *Call) error {
+	c.Name = strings.TrimSpace(c.Name)
 	c.Method = strings.ToUpper(strings.TrimSpace(c.Method))
 	c.URL = strings.TrimSpace(c.URL)
 	c.Type = normalizeType(c.Type)
@@ -327,6 +410,8 @@ var tmplFuncs = template.FuncMap{
 	"now":        func() int64 { return time.Now().Unix() },
 	"nowNano":    func() int64 { return time.Now().UnixNano() },
 	"pickOne":    pickOne,
+	"env":        os.Getenv,
+	"seq":        func() int64 { return seqCounter.Add(1) },
 }
 
 func pickOne(args ...string) string {
