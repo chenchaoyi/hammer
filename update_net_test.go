@@ -3,6 +3,7 @@ package main
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"io"
 	"net/http"
@@ -209,6 +210,38 @@ func TestDownloadWithFallback(t *testing.T) {
 			t.Error("expected error when every candidate fails")
 		}
 	})
+
+	t.Run("rejects invalid HTTP 200 payload and falls back to mirror", func(t *testing.T) {
+		primary := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			io.WriteString(w, "<html>mirror error page</html>")
+		}))
+		defer primary.Close()
+		mirror := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			io.WriteString(w, "VALID-PAYLOAD")
+		}))
+		defer mirror.Close()
+
+		validate := func(p string) error {
+			b, err := os.ReadFile(p)
+			if err != nil {
+				return err
+			}
+			if string(b) != "VALID-PAYLOAD" {
+				return errors.New("not valid payload")
+			}
+			return nil
+		}
+		path, err := downloadValidatedWithFallback(context.Background(), mirror.Client(),
+			primary.URL+"/asset", mirror.URL+"/", validate)
+		if err != nil {
+			t.Fatalf("downloadValidatedWithFallback: %v", err)
+		}
+		defer os.Remove(path)
+		got, _ := os.ReadFile(path)
+		if string(got) != "VALID-PAYLOAD" {
+			t.Errorf("content = %q; want VALID-PAYLOAD", got)
+		}
+	})
 }
 
 // errReader fails partway through a read to exercise the io.Copy error path.
@@ -369,6 +402,46 @@ func TestRunUpdateCheck(t *testing.T) {
 		}
 		if !strings.Contains(stripANSI(out), "canceled") {
 			t.Errorf("output missing 'canceled':\n%s", out)
+		}
+	})
+
+	t.Run("check -json writes structured JSON to stdout", func(t *testing.T) {
+		srv := newServer("v9.9.9", 0)
+		defer srv.Close()
+		setStringVar(t, &apiBaseURL, srv.URL)
+		setStringVar(t, &version, "v1.0.0")
+
+		var code int
+		out := captureFile(t, &os.Stdout, func() { code = runUpdate([]string{"-check", "-json"}) })
+		if code != exitOK {
+			t.Fatalf("exit = %d; want %d", code, exitOK)
+		}
+		var status struct {
+			Current         string `json:"current"`
+			Latest          string `json:"latest"`
+			UpdateAvailable bool   `json:"update_available"`
+		}
+		if err := json.Unmarshal([]byte(out), &status); err != nil {
+			t.Fatalf("invalid JSON: %v\n%s", err, out)
+		}
+		if status.Current != "v1.0.0" || status.Latest != "v9.9.9" || !status.UpdateAvailable {
+			t.Errorf("unexpected status: %+v", status)
+		}
+	})
+
+	t.Run("GITHUB_TOKEN is forwarded as Bearer auth", func(t *testing.T) {
+		var gotAuth string
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			gotAuth = r.Header.Get("Authorization")
+			io.WriteString(w, `{"tag_name":"v1.0.0"}`)
+		}))
+		defer srv.Close()
+		t.Setenv("GITHUB_TOKEN", "test-token-123")
+		if _, err := getRelease(context.Background(), srv.Client(), srv.URL); err != nil {
+			t.Fatalf("getRelease: %v", err)
+		}
+		if gotAuth != "Bearer test-token-123" {
+			t.Errorf("Authorization = %q; want Bearer test-token-123", gotAuth)
 		}
 	})
 }

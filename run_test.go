@@ -167,6 +167,13 @@ func TestRun_validationErrors(t *testing.T) {
 		{"rps zero", []string{"-url", "http://x", "-rps", "0"}},
 		{"bad output", []string{"-url", "http://x", "-output", "yaml"}},
 		{"error rate over one", []string{"-url", "http://x", "-max-error-rate", "2"}},
+		{"error rate invalid negative", []string{"-url", "http://x", "-max-error-rate", "-0.5"}},
+		{"negative duration", []string{"-url", "http://x", "-duration", "-1s"}},
+		{"zero timeout", []string{"-url", "http://x", "-timeout", "0s"}},
+		{"negative slow", []string{"-url", "http://x", "-slow", "-1s"}},
+		{"negative max-concurrency", []string{"-url", "http://x", "-max-concurrency", "-1"}},
+		{"negative max-p99", []string{"-url", "http://x", "-max-p99", "-10ms"}},
+		{"unexpected positional url", []string{"https://example.com"}},
 		{"bad ok codes", []string{"-url", "http://x", "-ok", "999"}},
 	}
 	for _, c := range cases {
@@ -208,5 +215,36 @@ func TestRun_statsEndpointServesLiveCounts(t *testing.T) {
 	// server enabled.
 	if code != exitOK {
 		t.Errorf("exit = %d; want %d", code, exitOK)
+	}
+}
+
+func TestRun_shutdownAccountsAllSentRequests(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer srv.Close()
+
+	code, stdout, _ := runMain(t, "-url", srv.URL, "-rps", "100", "-duration", "250ms",
+		"-max-concurrency", "4", "-quiet", "-output", "json")
+	if code != exitOK {
+		t.Fatalf("exit = %d; want %d", code, exitOK)
+	}
+	var rep JSONReport
+	if err := json.Unmarshal([]byte(stdout), &rep); err != nil {
+		t.Fatalf("invalid JSON: %v", err)
+	}
+	if rep.Sent != rep.Received+rep.Errors+rep.Canceled {
+		t.Errorf("accounting mismatch: sent=%d != recv(%d)+err(%d)+canceled(%d)",
+			rep.Sent, rep.Received, rep.Errors, rep.Canceled)
+	}
+}
+
+func TestRun_positionalURLPrintsHint(t *testing.T) {
+	code, _, stderr := runMain(t, "https://example.com")
+	if code != exitUsage {
+		t.Fatalf("exit = %d; want %d", code, exitUsage)
+	}
+	if !strings.Contains(stderr, "-url https://example.com") {
+		t.Errorf("stderr missing -url hint:\n%s", stderr)
 	}
 }

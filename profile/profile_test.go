@@ -384,3 +384,84 @@ func TestNextCall_returnsCallPointerForRecording(t *testing.T) {
 		t.Errorf("unexpected String: %q", s)
 	}
 }
+
+func TestNormalizeType_preservesCustomCasing(t *testing.T) {
+	prof, err := LoadFromReader(strings.NewReader(`[
+		{"Weight":1,"Method":"POST","URL":"http://x/a","Body":"<a/>","Type":"application/xml"},
+		{"Weight":1,"Method":"POST","URL":"http://x/b","Body":"a=1","Type":"www"},
+		{"Weight":1,"Method":"POST","URL":"http://x/c","Body":"{}","Type":"multipart/form-data; boundary=AbCdEf"}
+	]`))
+	if err != nil {
+		t.Fatalf("LoadFromReader: %v", err)
+	}
+	want := []string{"application/xml", "WWW", "multipart/form-data; boundary=AbCdEf"}
+	for i, w := range want {
+		if got := prof.Calls()[i].Type; got != w {
+			t.Errorf("call[%d].Type = %q; want %q", i, got, w)
+		}
+	}
+}
+
+func TestLoadFromReader_rejectsMissingMethodOrURL(t *testing.T) {
+	cases := []struct {
+		name string
+		body string
+	}{
+		{"missing method", `[{"Weight":1,"URL":"http://x/"}]`},
+		{"missing url", `[{"Weight":1,"Method":"GET"}]`},
+		{"trailing garbage after array", `[{"Weight":1,"Method":"GET","URL":"http://x/"}] {"extra":1}`},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if _, err := LoadFromReader(strings.NewReader(tc.body)); err == nil {
+				t.Errorf("expected error for %s", tc.name)
+			}
+		})
+	}
+}
+
+func TestCall_RenderHeaderTemplates(t *testing.T) {
+	prof, err := SingleCall("GET", "http://x/", "", "", map[string]string{
+		"X-Trace-Id": "{{ uuid }}",
+		"X-Static":   "fixed",
+	})
+	if err != nil {
+		t.Fatalf("SingleCall: %v", err)
+	}
+	c := prof.NextCall()
+	h1, err := c.RenderHeaders()
+	if err != nil {
+		t.Fatalf("RenderHeaders: %v", err)
+	}
+	h2, err := c.RenderHeaders()
+	if err != nil {
+		t.Fatalf("RenderHeaders 2: %v", err)
+	}
+	if h1["X-Static"] != "fixed" || strings.Contains(h1["X-Trace-Id"], "{{") {
+		t.Errorf("unexpected headers: %v", h1)
+	}
+	if h1["X-Trace-Id"] == h2["X-Trace-Id"] {
+		t.Errorf("expected distinct UUID header values, got %q twice", h1["X-Trace-Id"])
+	}
+	// Bad header template fails at load time.
+	if _, err := SingleCall("GET", "http://x/", "", "", map[string]string{"X-Bad": "{{ nope }}"}); err == nil {
+		t.Fatal("expected error for invalid header template")
+	}
+}
+
+func TestCall_RenderInvalidRandArgsReturnErrorInsteadOfPanic(t *testing.T) {
+	for _, raw := range []string{
+		"http://x/{{ randInt 0 }}",
+		"http://x/{{ randInt -5 }}",
+		"http://x/{{ randIntRange 10 10 }}",
+		"http://x/{{ randIntRange 10 5 }}",
+	} {
+		prof, err := SingleCall("GET", raw, "", "", nil)
+		if err != nil {
+			t.Fatalf("SingleCall(%q): %v", raw, err)
+		}
+		if _, _, err := prof.NextCall().Render(); err == nil {
+			t.Errorf("Render(%q) = nil; want error", raw)
+		}
+	}
+}

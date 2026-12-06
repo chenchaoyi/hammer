@@ -237,6 +237,58 @@ func TestIsHammerBinary(t *testing.T) {
 	}
 }
 
+func TestIsHomebrewManaged(t *testing.T) {
+	for _, p := range []string{
+		"/opt/homebrew/Caskroom/hammer/1.4.0/hammer",
+		"/usr/local/Cellar/hammer/1.4.0/bin/hammer",
+	} {
+		if !isHomebrewManaged(p) {
+			t.Errorf("isHomebrewManaged(%q) = false; want true", p)
+		}
+	}
+	for _, p := range []string{"/usr/local/bin/hammer", "/home/user/.local/bin/hammer"} {
+		if isHomebrewManaged(p) {
+			t.Errorf("isHomebrewManaged(%q) = true; want false", p)
+		}
+	}
+}
+
+func TestValidateArchiveAndChecksums(t *testing.T) {
+	dir := t.TempDir()
+
+	badGzip := filepath.Join(dir, "bad.tar.gz")
+	if err := os.WriteFile(badGzip, []byte("<html>rate limited</html>"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := validateArchiveFile(badGzip, false); err == nil {
+		t.Error("expected HTML file to fail gzip validation")
+	}
+
+	goodGzip := filepath.Join(dir, "good.tar.gz")
+	writeTarGz(t, goodGzip, "hammer", []byte("bin"))
+	if err := validateArchiveFile(goodGzip, false); err != nil {
+		t.Errorf("valid tar.gz failed validation: %v", err)
+	}
+
+	goodZip := filepath.Join(dir, "good.zip")
+	writeZip(t, goodZip, "hammer.exe", []byte("bin"))
+	if err := validateArchiveFile(goodZip, true); err != nil {
+		t.Errorf("valid zip failed validation: %v", err)
+	}
+
+	sums := filepath.Join(dir, "SHA256SUMS")
+	sum := sha256.Sum256([]byte("x"))
+	if err := os.WriteFile(sums, []byte(hex.EncodeToString(sum[:])+"  hammer-darwin-arm64.tar.gz\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := validateChecksumsFile(sums, "hammer-darwin-arm64.tar.gz"); err != nil {
+		t.Errorf("valid SHA256SUMS failed: %v", err)
+	}
+	if err := validateChecksumsFile(sums, "missing.tar.gz"); err == nil {
+		t.Error("expected missing asset to fail SHA256SUMS validation")
+	}
+}
+
 // --- test helpers ---------------------------------------------------------
 
 func writeTarGz(t *testing.T, path, name string, content []byte) {

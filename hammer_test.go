@@ -783,7 +783,7 @@ func TestThresholds_configured(t *testing.T) {
 func TestThresholds_evaluate(t *testing.T) {
 	r := &JSONReport{
 		ErrorRate: 0.02,
-		LatencyMs: LatencyReport{P50: 10, P95: 80, P99: 150},
+		LatencyMs: LatencyReport{Samples: 100, P50: 10, P95: 80, P99: 150},
 	}
 
 	// No thresholds → nil report.
@@ -818,6 +818,96 @@ func TestThresholds_evaluate(t *testing.T) {
 	pass := thresholds{maxErrorRate: 0.05, maxP50: 50 * time.Millisecond, maxP95: 100 * time.Millisecond}
 	if cr := pass.evaluate(r); cr == nil || !cr.Passed {
 		t.Errorf("expected all-pass, got %+v", cr)
+	}
+}
+
+func TestThresholds_zeroSamplesFailsLatencyChecks(t *testing.T) {
+	// 100% errors -> 0 latency samples. A latency SLO must FAIL, not silently pass with 0ms.
+	r := &JSONReport{
+		Sent:      10,
+		Received:  0,
+		Errors:    10,
+		ErrorRate: 1.0,
+		LatencyMs: LatencyReport{Samples: 0},
+	}
+	cr := (thresholds{maxErrorRate: -1, maxP99: 500 * time.Millisecond}).evaluate(r)
+	if cr == nil || cr.Passed {
+		t.Fatalf("expected FAIL when Samples == 0, got %+v", cr)
+	}
+	if len(cr.Results) != 1 || cr.Results[0].OK || cr.Results[0].Reason == "" {
+		t.Errorf("unexpected result: %+v", cr.Results)
+	}
+	var buf bytes.Buffer
+	withColorState(t, false, false)
+	printChecks(&buf, cr)
+	if !strings.Contains(buf.String(), "no successful samples") {
+		t.Errorf("printChecks output missing reason:\n%s", buf.String())
+	}
+}
+
+func TestHammer_hostHeaderAndCustomContentTypeAndDeleteBody(t *testing.T) {
+	var gotHost, gotCT, gotTrace string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gotHost = r.Host
+		gotCT = r.Header.Get("Content-Type")
+		gotTrace = r.Header.Get("X-Trace-Id")
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer srv.Close()
+
+	prof, err := profile.SingleCall("DELETE", srv.URL, `<req/>`, "application/xml", map[string]string{
+		"Host":       "virtual.example.test",
+		"X-Trace-Id": "{{ uuid }}",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	c := newTestCounter(t, prof, time.Second, time.Second)
+	c.hammer(context.Background())
+
+	if gotHost != "virtual.example.test" {
+		t.Errorf("Host = %q; want virtual.example.test", gotHost)
+	}
+	if gotCT != "application/xml" {
+		t.Errorf("Content-Type = %q; want application/xml (case preserved)", gotCT)
+	}
+	if gotTrace == "" || strings.Contains(gotTrace, "{{") {
+		t.Errorf("X-Trace-Id template not expanded: %q", gotTrace)
+	}
+}
+
+func TestHammer_noRedirectReturns3xxDirectly(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/start" {
+			http.Redirect(w, r, "/dest", http.StatusFound)
+			return
+		}
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer srv.Close()
+
+	prof := loadOneCallProfile(t, srv.URL+"/start", "GET", "", "")
+	c := newTestCounter(t, prof, time.Second, time.Second)
+	c.disableRedirects()
+	c.hammer(context.Background())
+
+	if got := c.statusCounts[302].Load(); got != 1 {
+		t.Errorf("statusCounts[302] = %d; want 1", got)
+	}
+	if got := c.statusCounts[200].Load(); got != 0 {
+		t.Errorf("statusCounts[200] = %d; want 0 (redirect should not be followed)", got)
+	}
+}
+
+func TestNewCounter_enablesHTTP2(t *testing.T) {
+	prof := loadOneCallProfile(t, "https://example.com/", "GET", "", "")
+	c := newTestCounter(t, prof, time.Second, time.Second)
+	tr, ok := c.client.Transport.(*http.Transport)
+	if !ok {
+		t.Fatalf("Transport type = %T", c.client.Transport)
+	}
+	if !tr.ForceAttemptHTTP2 {
+		t.Error("ForceAttemptHTTP2 = false; want true")
 	}
 }
 

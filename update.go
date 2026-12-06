@@ -47,6 +47,8 @@ type updateOptions struct {
 	target     string // pin a specific release tag (e.g. v1.2.0); empty means latest
 	yes        bool   // skip the confirmation prompt
 	mirrorMode string // auto | github | ghproxy | <http(s)://proxy/>
+	asJSON     bool   // emit structured JSON for -check
+	output     string // text | json
 }
 
 func updateUsage(fs *flag.FlagSet) func() {
@@ -64,10 +66,12 @@ Options:
 Environment:
   HAMMER_REPO              GitHub "owner/name" to update from (default %s)
   HAMMER_INSTALL_MIRROR    auto | github | ghproxy | <http(s)://proxy/> (same as -mirror)
+  GITHUB_TOKEN / GH_TOKEN  optional GitHub token to raise API rate limits
 
 Examples:
   hammer update                 # update to the latest release
   hammer update -check          # report whether a newer version exists
+  hammer update -check -json    # machine-readable update status on stdout
   hammer update -version v1.2.0 # install a specific release
   hammer update -mirror ghproxy # force downloads through the mirror chain
 `, defaultUpdateRepo)
@@ -85,6 +89,8 @@ func runUpdate(args []string) int {
 	fs.BoolVar(&opt.yes, "y", false, "skip the confirmation prompt (shorthand)")
 	fs.StringVar(&opt.mirrorMode, "mirror", os.Getenv("HAMMER_INSTALL_MIRROR"),
 		"download mirror: auto | github | ghproxy | <http(s)://proxy/>")
+	fs.BoolVar(&opt.asJSON, "json", false, "emit -check result as JSON to stdout (alias for -output json)")
+	fs.StringVar(&opt.output, "output", "text", "output format for -check: text or json")
 	if err := fs.Parse(args); err != nil {
 		if err == flag.ErrHelp {
 			return exitOK
@@ -92,12 +98,19 @@ func runUpdate(args []string) int {
 		// flag already printed the error and usage.
 		return exitUsage
 	}
+	switch opt.output {
+	case "text", "json":
+	default:
+		fmt.Fprintf(os.Stderr, "Error: -output must be \"text\" or \"json\", got %q\n", opt.output)
+		return exitUsage
+	}
+	wantJSON := opt.asJSON || opt.output == "json"
 	if opt.mirrorMode == "" {
 		opt.mirrorMode = "auto"
 	}
 
 	colorErr = colorEnabled(os.Stderr)
-	colorOut = colorEnabled(os.Stdout)
+	colorOut = colorEnabled(os.Stdout) && !wantJSON
 
 	repo := os.Getenv("HAMMER_REPO")
 	if repo == "" {
@@ -124,19 +137,49 @@ func runUpdate(args []string) int {
 
 	latest := release.TagName
 	current := version
+	available := opt.target != "" || isNewer(current, latest)
 
-	fmt.Fprintf(os.Stderr, "%s %s\n", po("Current version:", cDim), po(current, cFg, cBold))
-	fmt.Fprintf(os.Stderr, "%s  %s\n", po("Latest version:", cDim), po(latest, cFg, cBold))
+	if opt.check && wantJSON {
+		out := struct {
+			Current         string `json:"current"`
+			Latest          string `json:"latest"`
+			UpdateAvailable bool   `json:"update_available"`
+		}{Current: current, Latest: latest, UpdateAvailable: available}
+		enc := json.NewEncoder(os.Stdout)
+		enc.SetIndent("", "  ")
+		if err := enc.Encode(out); err != nil {
+			fmt.Fprintf(os.Stderr, "Error: encode update status: %v\n", err)
+			return exitSetup
+		}
+		return exitOK
+	}
+
+	fmt.Fprintf(os.Stderr, "%s %s\n", pe("Current version:", cDim), pe(current, cFg, cBold))
+	fmt.Fprintf(os.Stderr, "%s  %s\n", pe("Latest version:", cDim), pe(latest, cFg, cBold))
 
 	if opt.target == "" && !isNewer(current, latest) {
-		fmt.Fprintln(os.Stderr, po("hammer is already up to date.", cGreen, cBold))
+		fmt.Fprintln(os.Stderr, pe("hammer is already up to date.", cGreen, cBold))
 		return exitOK
 	}
 
 	if opt.check {
 		fmt.Fprintf(os.Stderr, "%s %s %s\n",
-			po("Update available:", cYelHi, cBold), po(current, cDim), po("-> "+latest, cGreen, cBold))
+			pe("Update available:", cYelHi, cBold), pe(current, cDim), pe("-> "+latest, cGreen, cBold))
 		return exitOK
+	}
+
+	// --- Locate this executable ----------------------------------------
+	exe, err := os.Executable()
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "Error: locate current binary: %v\n", err)
+		return exitSetup
+	}
+	if resolved, rerr := filepath.EvalSymlinks(exe); rerr == nil {
+		exe = resolved
+	}
+	if isHomebrewManaged(exe) {
+		fmt.Fprintf(os.Stderr, "%s %s looks managed by Homebrew; prefer %s to keep Homebrew in sync.\n",
+			pe("Note:", cYelHi, cBold), exe, pe("brew upgrade hammer", cCyan))
 	}
 
 	// --- Confirm -------------------------------------------------------
@@ -152,38 +195,32 @@ func runUpdate(args []string) int {
 		}
 	}
 
-	// --- Locate this executable ----------------------------------------
-	exe, err := os.Executable()
-	if err != nil {
-		fmt.Fprintf(os.Stderr, "Error: locate current binary: %v\n", err)
-		return exitSetup
-	}
-	if resolved, rerr := filepath.EvalSymlinks(exe); rerr == nil {
-		exe = resolved
-	}
-
 	// --- Download the archive + checksums ------------------------------
 	assetName, isZip := assetNameFor(runtime.GOOS, runtime.GOARCH)
 	base := fmt.Sprintf("%s/%s/releases/download/%s", downloadBaseURL, repo, latest)
 
-	fmt.Fprintf(os.Stderr, "Downloading %s\n", po(assetName, cCyan))
-	archive, err := downloadWithFallback(ctx, client, base+"/"+assetName, opt.mirrorMode)
+	fmt.Fprintf(os.Stderr, "Downloading %s\n", pe(assetName, cCyan))
+	archive, err := downloadValidatedWithFallback(ctx, client, base+"/"+assetName, opt.mirrorMode,
+		func(p string) error { return validateArchiveFile(p, isZip) })
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "Error: download %s: %v\n", assetName, err)
 		return exitSetup
 	}
+	defer os.Remove(archive)
 
 	if os.Getenv("HAMMER_SKIP_CHECKSUM") != "1" {
-		sums, serr := downloadWithFallback(ctx, client, base+"/SHA256SUMS", opt.mirrorMode)
+		sums, serr := downloadValidatedWithFallback(ctx, client, base+"/SHA256SUMS", opt.mirrorMode,
+			func(p string) error { return validateChecksumsFile(p, assetName) })
 		if serr != nil {
 			fmt.Fprintf(os.Stderr, "Error: download SHA256SUMS: %v\n", serr)
 			return exitSetup
 		}
+		defer os.Remove(sums)
 		if verr := verifyChecksum(archive, assetName, sums); verr != nil {
 			fmt.Fprintf(os.Stderr, "Error: %v\n", verr)
 			return exitSetup
 		}
-		fmt.Fprintln(os.Stderr, po("Checksum verified.", cDim))
+		fmt.Fprintln(os.Stderr, pe("Checksum verified.", cDim))
 	}
 
 	// --- Extract the new binary ----------------------------------------
@@ -192,6 +229,7 @@ func runUpdate(args []string) int {
 		fmt.Fprintf(os.Stderr, "Error: extract binary: %v\n", err)
 		return exitSetup
 	}
+	defer os.Remove(newBin)
 
 	// --- Atomically replace the running binary -------------------------
 	if err := replaceExecutable(exe, newBin); err != nil {
@@ -203,8 +241,16 @@ func runUpdate(args []string) int {
 	}
 
 	fmt.Fprintf(os.Stderr, "%s hammer updated to %s (%s)\n",
-		po("✓", cGreen, cBold), po(latest, cGreen, cBold), exe)
+		pe("✓", cGreen, cBold), pe(latest, cGreen, cBold), exe)
 	return exitOK
+}
+
+// isHomebrewManaged reports whether exe lives inside a Homebrew Cellar or
+// Caskroom directory, where `brew upgrade hammer` is preferred over in-place
+// self-update.
+func isHomebrewManaged(exe string) bool {
+	slashed := filepath.ToSlash(exe)
+	return strings.Contains(slashed, "/Caskroom/") || strings.Contains(slashed, "/Cellar/")
 }
 
 // --- GitHub release lookup ------------------------------------------------
@@ -230,6 +276,11 @@ func getRelease(ctx context.Context, client *http.Client, url string) (*ghReleas
 	}
 	req.Header.Set("Accept", "application/vnd.github+json")
 	req.Header.Set("User-Agent", "hammer-updater")
+	if tok := strings.TrimSpace(os.Getenv("GITHUB_TOKEN")); tok != "" {
+		req.Header.Set("Authorization", "Bearer "+tok)
+	} else if tok := strings.TrimSpace(os.Getenv("GH_TOKEN")); tok != "" {
+		req.Header.Set("Authorization", "Bearer "+tok)
+	}
 	res, err := client.Do(req)
 	if err != nil {
 		return nil, err
@@ -282,21 +333,85 @@ func candidateURLs(githubURL, mirrorMode string) []string {
 // downloadWithFallback fetches a URL into a temp file, trying GitHub and any
 // configured mirrors in order. It returns the path to the downloaded file.
 func downloadWithFallback(ctx context.Context, client *http.Client, githubURL, mirrorMode string) (string, error) {
+	return downloadValidatedWithFallback(ctx, client, githubURL, mirrorMode, nil)
+}
+
+// downloadValidatedWithFallback fetches a URL through the mirror chain and
+// rejects invalid responses (e.g. HTTP 200 HTML error pages from a mirror)
+// before falling back to the next candidate.
+func downloadValidatedWithFallback(ctx context.Context, client *http.Client, githubURL, mirrorMode string, validate func(string) error) (string, error) {
 	var lastErr error
 	for i, candidate := range candidateURLs(githubURL, mirrorMode) {
 		if i > 0 {
-			fmt.Fprintf(os.Stderr, "Retrying via mirror: %s\n", po(mirrorHost(candidate), cDim))
+			fmt.Fprintf(os.Stderr, "Retrying via mirror: %s\n", pe(mirrorHost(candidate), cDim))
 		}
 		path, err := downloadTo(ctx, client, candidate)
-		if err == nil {
-			return path, nil
+		if err != nil {
+			lastErr = err
+			continue
 		}
-		lastErr = err
+		if validate != nil {
+			if verr := validate(path); verr != nil {
+				os.Remove(path)
+				lastErr = verr
+				continue
+			}
+		}
+		return path, nil
 	}
 	if lastErr == nil {
 		lastErr = fmt.Errorf("no download candidates")
 	}
 	return "", fmt.Errorf("GitHub and every configured mirror failed: %w", lastErr)
+}
+
+func validateArchiveFile(path string, isZip bool) error {
+	if isZip {
+		zr, err := zip.OpenReader(path)
+		if err != nil {
+			return fmt.Errorf("invalid zip archive: %w", err)
+		}
+		_ = zr.Close()
+		return nil
+	}
+	f, err := os.Open(path)
+	if err != nil {
+		return err
+	}
+	defer f.Close()
+	gz, err := gzip.NewReader(f)
+	if err != nil {
+		return fmt.Errorf("invalid gzip archive: %w", err)
+	}
+	_ = gz.Close()
+	return nil
+}
+
+func validateChecksumsFile(path, assetName string) error {
+	f, err := os.Open(path)
+	if err != nil {
+		return err
+	}
+	defer f.Close()
+	scanner := bufio.NewScanner(f)
+	for scanner.Scan() {
+		fields := strings.Fields(scanner.Text())
+		if len(fields) >= 2 && fields[1] == assetName && isHex64(fields[0]) {
+			return nil
+		}
+	}
+	if err := scanner.Err(); err != nil {
+		return err
+	}
+	return fmt.Errorf("invalid SHA256SUMS (missing 64-hex entry for %s)", assetName)
+}
+
+func isHex64(s string) bool {
+	if len(s) != 64 {
+		return false
+	}
+	_, err := hex.DecodeString(s)
+	return err == nil
 }
 
 func downloadTo(ctx context.Context, client *http.Client, url string) (string, error) {

@@ -108,6 +108,7 @@ type Counter struct {
 func newCounter(p *profile.Profile, timeout, slow time.Duration, proxyURL string, insecureTLS, debug bool, extraOK map[int]bool) (*Counter, error) {
 	tr := &http.Transport{
 		DisableKeepAlives:   false,
+		ForceAttemptHTTP2:   true,
 		MaxIdleConns:        4096,
 		MaxIdleConnsPerHost: 1024,
 		IdleConnTimeout:     90 * time.Second,
@@ -128,6 +129,14 @@ func newCounter(p *profile.Profile, timeout, slow time.Duration, proxyURL string
 		latMs:         make([]float64, 0, 4096),
 		debug:         debug,
 	}, nil
+}
+
+// disableRedirects configures the HTTP client to return 3xx responses directly
+// instead of following Location headers.
+func (c *Counter) disableRedirects() {
+	c.client.CheckRedirect = func(*http.Request, []*http.Request) error {
+		return http.ErrUseLastResponse
+	}
 }
 
 func (c *Counter) isOK(statusCode int) bool {
@@ -153,6 +162,16 @@ func (c *Counter) hammer(ctx context.Context) {
 		return
 	}
 
+	hdrs, err := call.RenderHeaders()
+	if err != nil {
+		c.errCount.Add(1)
+		c.netErrCounts[netErrOther].Add(1)
+		if c.debug {
+			log.Printf("render header template for %s %s: %v", method, call.URL, err)
+		}
+		return
+	}
+
 	var reqBody io.Reader
 	if body != "" {
 		reqBody = strings.NewReader(body)
@@ -167,7 +186,7 @@ func (c *Counter) hammer(ctx context.Context) {
 		return
 	}
 
-	if method == "PATCH" || method == "PUT" || method == "POST" {
+	if method == "PATCH" || method == "PUT" || method == "POST" || body != "" {
 		switch ctype {
 		case "REST":
 			req.Header.Set("Content-Type", "application/json; charset=utf-8")
@@ -180,7 +199,12 @@ func (c *Counter) hammer(ctx context.Context) {
 		}
 	}
 	// Per-call headers override the auto-inferred Content-Type.
-	for k, v := range call.Headers {
+	// net/http ignores req.Header.Set("Host", ...); assign req.Host explicitly.
+	for k, v := range hdrs {
+		if strings.EqualFold(k, "Host") {
+			req.Host = v
+			continue
+		}
 		req.Header.Set(k, v)
 	}
 
@@ -373,70 +397,80 @@ func (c *Counter) netErrBreakdownWith(colorize colorFunc) string {
 // report writes the human-readable summary to w. checks may be nil when no
 // SLO thresholds were configured.
 func (c *Counter) report(w io.Writer, checks *ChecksReport) {
-	c.latMu.Lock()
-	samples := append([]float64(nil), c.latMs...)
-	c.latMu.Unlock()
-	sort.Float64s(samples)
+	r := c.buildJSONReport(time.Time{}, time.Time{}, 0, "")
+	r.Checks = checks
+	renderTextReport(w, r, c.slowThreshold)
+}
 
+// renderTextReport formats an already-built JSONReport as human-readable text.
+// Rendering from the same snapshot guarantees stdout and -json-out agree and
+// avoids sorting the latency slice twice.
+func renderTextReport(w io.Writer, r *JSONReport, slowThreshold time.Duration) {
 	fmt.Fprintln(w)
 	fmt.Fprintln(w, po("=== Summary ===", cOrange, cBold))
-	fmt.Fprintf(w, "%s     %s\n", po("Sent:", cDim), po(strconv.FormatInt(c.sentCount.Load(), 10), cFg))
-	fmt.Fprintf(w, "%s %s\n", po("Received:", cDim), po(strconv.FormatInt(c.recvCount.Load(), 10), cFg))
-	errs := c.errCount.Load()
+	fmt.Fprintf(w, "%s     %s\n", po("Sent:", cDim), po(strconv.FormatInt(r.Sent, 10), cFg))
+	fmt.Fprintf(w, "%s %s\n", po("Received:", cDim), po(strconv.FormatInt(r.Received, 10), cFg))
 	errColor := cGreen
-	if errs > 0 {
+	if r.Errors > 0 {
 		errColor = cRed
 	}
-	fmt.Fprintf(w, "%s   %s\n", po("Errors:", cDim), po(strconv.FormatInt(errs, 10), errColor))
-	if canceled := c.canceledCount.Load(); canceled > 0 {
+	fmt.Fprintf(w, "%s   %s\n", po("Errors:", cDim), po(strconv.FormatInt(r.Errors, 10), errColor))
+	if r.Canceled > 0 {
 		fmt.Fprintf(w, "%s %s  (in-flight at shutdown)\n",
-			po("Canceled:", cDim), po(strconv.FormatInt(canceled, 10), cFg))
+			po("Canceled:", cDim), po(strconv.FormatInt(r.Canceled, 10), cFg))
 	}
-	slow := c.slowCount.Load()
 	slowColor := cGreen
-	if slow > 0 {
+	if r.Slow > 0 {
 		slowColor = cYellow
 	}
 	fmt.Fprintf(w, "%s     %s  (> %s)\n",
-		po("Slow:", cDim), po(strconv.FormatInt(slow, 10), slowColor), c.slowThreshold)
+		po("Slow:", cDim), po(strconv.FormatInt(r.Slow, 10), slowColor), slowThreshold)
 
 	fmt.Fprintln(w)
 	fmt.Fprintln(w, po("Status codes:", cYelHi, cBold))
-	fmt.Fprint(w, c.statusBreakdown())
+	if len(r.StatusCodes) == 0 {
+		fmt.Fprintf(w, "  %s\n", po("(none)", cDim))
+	} else {
+		for _, sc := range r.StatusCodes {
+			fmt.Fprintf(w, "  %s: %s\n",
+				po(strconv.Itoa(sc.Code), statusColor(sc.Code)),
+				po(strconv.FormatInt(sc.Count, 10), cFg))
+		}
+	}
 
-	if netErrs := c.netErrBreakdown(); netErrs != "" {
+	if len(r.NetworkErrors) > 0 {
 		fmt.Fprintln(w)
 		fmt.Fprintln(w, po("Network errors:", cYelHi, cBold))
-		fmt.Fprint(w, netErrs)
+		for _, ne := range r.NetworkErrors {
+			fmt.Fprintf(w, "  %s\n", po(fmt.Sprintf("%s: %d", ne.Category, ne.Count), cRed))
+		}
 	}
 
-	if len(samples) == 0 {
+	if r.LatencyMs.Samples == 0 {
 		fmt.Fprintln(w)
 		fmt.Fprintln(w, "No successful samples; latency stats unavailable.")
-		printChecks(w, checks)
+		printChecks(w, r.Checks)
 		return
 	}
-	var sum float64
-	for _, v := range samples {
-		sum += v
-	}
-	mean := sum / float64(len(samples))
 	fmt.Fprintln(w)
 	fmt.Fprintf(w, "%s  min=%s  mean=%s  p50=%s  p90=%s  p95=%s  p99=%s  max=%s\n",
 		po("Latency (ms):", cCyan),
-		po(fmt.Sprintf("%.2f", samples[0]), cFg, cBold),
-		po(fmt.Sprintf("%.2f", mean), cFg, cBold),
-		po(fmt.Sprintf("%.2f", percentile(samples, 0.50)), cFg, cBold),
-		po(fmt.Sprintf("%.2f", percentile(samples, 0.90)), cFg, cBold),
-		po(fmt.Sprintf("%.2f", percentile(samples, 0.95)), cFg, cBold),
-		po(fmt.Sprintf("%.2f", percentile(samples, 0.99)), cFg, cBold),
-		po(fmt.Sprintf("%.2f", samples[len(samples)-1]), cFg, cBold))
+		po(fmt.Sprintf("%.2f", r.LatencyMs.Min), cFg, cBold),
+		po(fmt.Sprintf("%.2f", r.LatencyMs.Mean), cFg, cBold),
+		po(fmt.Sprintf("%.2f", r.LatencyMs.P50), cFg, cBold),
+		po(fmt.Sprintf("%.2f", r.LatencyMs.P90), cFg, cBold),
+		po(fmt.Sprintf("%.2f", r.LatencyMs.P95), cFg, cBold),
+		po(fmt.Sprintf("%.2f", r.LatencyMs.P99), cFg, cBold),
+		po(fmt.Sprintf("%.2f", r.LatencyMs.Max), cFg, cBold))
 
 	fmt.Fprintln(w)
 	fmt.Fprintln(w, po("--- Per call ---", cDim))
-	fmt.Fprint(w, c.profile.Print())
+	for _, pc := range r.PerCall {
+		fmt.Fprintf(w, "API: %s %s\nTotal Call: %d\nAvg RT: %.4fs\n+++++++\n",
+			pc.Method, pc.URL, pc.Count, pc.AvgRTSec)
+	}
 
-	printChecks(w, checks)
+	printChecks(w, r.Checks)
 }
 
 // printChecks renders the SLO threshold results, if any were configured.
@@ -455,8 +489,13 @@ func printChecks(w io.Writer, checks *ChecksReport) {
 			statusColor = cRed
 			cmp = ">"
 		}
-		fmt.Fprintf(w, "  %-12s %.4g %s %.4g %s  %s\n",
-			r.Name, r.Actual, cmp, r.Limit, r.Unit, po(status, statusColor))
+		if r.Reason != "" {
+			fmt.Fprintf(w, "  %-12s %s (limit %.4g %s)  %s\n",
+				r.Name, r.Reason, r.Limit, r.Unit, po(status, statusColor))
+		} else {
+			fmt.Fprintf(w, "  %-12s %.4g %s %.4g %s  %s\n",
+				r.Name, r.Actual, cmp, r.Limit, r.Unit, po(status, statusColor))
+		}
 	}
 	verdict := "PASS"
 	verdictColor := cGreen
@@ -504,6 +543,7 @@ type CheckResult struct {
 	Actual float64 `json:"actual"`
 	Unit   string  `json:"unit"`
 	OK     bool    `json:"ok"`
+	Reason string  `json:"reason,omitempty"`
 }
 
 // ChecksReport aggregates every configured SLO threshold and the overall
@@ -655,17 +695,33 @@ func (t thresholds) evaluate(r *JSONReport) *ChecksReport {
 			Name: name, Limit: limit, Actual: actual, Unit: unit, OK: ok,
 		})
 	}
+	addLatency := func(name string, limit time.Duration, actual float64) {
+		limitMs := float64(limit) / float64(time.Millisecond)
+		if r.LatencyMs.Samples == 0 {
+			cr.Passed = false
+			cr.Results = append(cr.Results, CheckResult{
+				Name:   name,
+				Limit:  limitMs,
+				Actual: 0,
+				Unit:   "ms",
+				OK:     false,
+				Reason: "no successful samples",
+			})
+			return
+		}
+		add(name, limitMs, actual, "ms")
+	}
 	if t.maxErrorRate >= 0 {
 		add("error_rate", t.maxErrorRate, r.ErrorRate, "")
 	}
 	if t.maxP50 > 0 {
-		add("p50_ms", float64(t.maxP50)/float64(time.Millisecond), r.LatencyMs.P50, "ms")
+		addLatency("p50_ms", t.maxP50, r.LatencyMs.P50)
 	}
 	if t.maxP95 > 0 {
-		add("p95_ms", float64(t.maxP95)/float64(time.Millisecond), r.LatencyMs.P95, "ms")
+		addLatency("p95_ms", t.maxP95, r.LatencyMs.P95)
 	}
 	if t.maxP99 > 0 {
-		add("p99_ms", float64(t.maxP99)/float64(time.Millisecond), r.LatencyMs.P99, "ms")
+		addLatency("p99_ms", t.maxP99, r.LatencyMs.P99)
 	}
 	return cr
 }
@@ -747,8 +803,9 @@ Usage:
   hammer -url URL [options]                 # zero-config: hammer a single URL
   hammer -profile FILE [options]            # weighted traffic mix from a file
   hammer -profile - [options]               # read the profile from stdin
-  hammer update [options]                    # self-update to the latest release
-  hammer selftest [-json]                    # smoke-test this binary (no target needed)
+  hammer update [options]                   # self-update to the latest release
+  hammer selftest [-output json]            # smoke-test this binary (no target needed)
+  hammer version                            # print version and exit
 
 Agent-friendly options:
   -output json    emit the structured report to stdout (logs stay on stderr)
@@ -777,6 +834,13 @@ func main() {
 			os.Exit(runUpdate(os.Args[2:]))
 		case "selftest":
 			os.Exit(runSelftest(os.Args[2:]))
+		case "version":
+			fmt.Printf("hammer %s\n", version)
+			os.Exit(exitOK)
+		case "help":
+			flag.CommandLine.SetOutput(os.Stdout)
+			usage()
+			os.Exit(exitOK)
 		}
 	}
 	os.Exit(run())
@@ -784,28 +848,30 @@ func main() {
 
 func run() int {
 	var (
-		rps           int
-		profileFile   string
-		targetURL     string
-		method        string
-		body          string
-		contentType   string
-		duration      time.Duration
-		timeout       time.Duration
-		slowThreshold time.Duration
-		proxy         string
-		insecureTLS   bool
-		debug         bool
-		quiet         bool
-		output        string
-		statsAddr     string
-		extraOKList   string
-		jsonOut       string
-		showVersion   bool
-		maxErrorRate  float64
-		maxP50        time.Duration
-		maxP95        time.Duration
-		maxP99        time.Duration
+		rps            int
+		profileFile    string
+		targetURL      string
+		method         string
+		body           string
+		contentType    string
+		duration       time.Duration
+		timeout        time.Duration
+		slowThreshold  time.Duration
+		proxy          string
+		insecureTLS    bool
+		noRedirect     bool
+		maxConcurrency int
+		debug          bool
+		quiet          bool
+		output         string
+		statsAddr      string
+		extraOKList    string
+		jsonOut        string
+		showVersion    bool
+		maxErrorRate   float64
+		maxP50         time.Duration
+		maxP95         time.Duration
+		maxP99         time.Duration
 	)
 	headers := headerFlag{}
 
@@ -816,12 +882,14 @@ func run() int {
 	flag.StringVar(&method, "method", "GET", "HTTP method for -url mode")
 	flag.StringVar(&body, "body", "", "request body for -url mode (templating supported)")
 	flag.StringVar(&contentType, "content-type", "", "Content-Type for -url mode: REST, WWW, or a raw value")
-	flag.Var(headers, "header", "header for -url mode as 'Key: Value' (repeatable)")
+	flag.Var(headers, "header", "header for -url mode as 'Key: Value' (repeatable; templating supported)")
 	flag.DurationVar(&duration, "duration", 0, "total duration to run; 0 means run until interrupted")
 	flag.DurationVar(&timeout, "timeout", 30*time.Second, "per-request HTTP timeout")
 	flag.DurationVar(&slowThreshold, "slow", time.Second, "log + count responses slower than this threshold")
 	flag.StringVar(&proxy, "proxy", "", "HTTP proxy URL (e.g. http://127.0.0.1:8888)")
 	flag.BoolVar(&insecureTLS, "insecure", false, "skip TLS certificate verification")
+	flag.BoolVar(&noRedirect, "no-redirect", false, "do not follow HTTP 3xx redirects")
+	flag.IntVar(&maxConcurrency, "max-concurrency", 0, "cap in-flight requests; 0 means unlimited")
 	flag.BoolVar(&debug, "debug", false, "verbose request/response logging")
 	flag.BoolVar(&quiet, "quiet", false, "suppress the per-second progress monitor and info logs")
 	flag.StringVar(&output, "output", "text", "final report format: text (human) or json (machine-readable, to stdout)")
@@ -841,6 +909,14 @@ func run() int {
 	}
 
 	// --- Validate flags ------------------------------------------------
+	if flag.NArg() > 0 {
+		arg := flag.Arg(0)
+		fmt.Fprintf(os.Stderr, "Error: unexpected positional argument %q\n", arg)
+		if strings.HasPrefix(arg, "http://") || strings.HasPrefix(arg, "https://") {
+			fmt.Fprintf(os.Stderr, "Hint: pass target URLs via -url, e.g.: hammer -url %s\n", arg)
+		}
+		return exitUsage
+	}
 	switch output {
 	case "text", "json":
 	default:
@@ -851,8 +927,33 @@ func run() int {
 		fmt.Fprintln(os.Stderr, "Error: -rps must be positive")
 		return exitUsage
 	}
-	if maxErrorRate > 1 {
-		fmt.Fprintln(os.Stderr, "Error: -max-error-rate must be in [0,1]")
+	interval := time.Second / time.Duration(rps)
+	if interval <= 0 {
+		fmt.Fprintln(os.Stderr, "Error: -rps is too large")
+		return exitUsage
+	}
+	if duration < 0 {
+		fmt.Fprintln(os.Stderr, "Error: -duration must be non-negative")
+		return exitUsage
+	}
+	if timeout <= 0 {
+		fmt.Fprintln(os.Stderr, "Error: -timeout must be positive")
+		return exitUsage
+	}
+	if slowThreshold < 0 {
+		fmt.Fprintln(os.Stderr, "Error: -slow must be non-negative")
+		return exitUsage
+	}
+	if maxConcurrency < 0 {
+		fmt.Fprintln(os.Stderr, "Error: -max-concurrency must be non-negative")
+		return exitUsage
+	}
+	if maxErrorRate > 1 || (maxErrorRate < 0 && maxErrorRate != -1) {
+		fmt.Fprintln(os.Stderr, "Error: -max-error-rate must be in [0,1] (or -1 to disable)")
+		return exitUsage
+	}
+	if maxP50 < 0 || maxP95 < 0 || maxP99 < 0 {
+		fmt.Fprintln(os.Stderr, "Error: -max-p50, -max-p95, and -max-p99 must be non-negative")
 		return exitUsage
 	}
 	if targetURL != "" && profileFile != "" {
@@ -900,6 +1001,9 @@ func run() int {
 		fmt.Fprintf(os.Stderr, "Error: init: %v\n", err)
 		return exitSetup
 	}
+	if noRedirect {
+		c.disableRedirects()
+	}
 	c.quiet = quiet
 
 	thr := thresholds{maxErrorRate: maxErrorRate, maxP50: maxP50, maxP95: maxP95, maxP99: maxP99}
@@ -919,6 +1023,11 @@ func run() int {
 	}
 
 	if statsAddr != "" {
+		ln, err := net.Listen("tcp", statsAddr)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "Error: listen stats server on %s: %v\n", statsAddr, err)
+			return exitSetup
+		}
 		mux := http.NewServeMux()
 		mux.HandleFunc("/stats", func(w http.ResponseWriter, _ *http.Request) {
 			w.Header().Set("Content-Type", "text/plain; charset=utf-8")
@@ -930,9 +1039,9 @@ func run() int {
 			}
 			fmt.Fprintf(w, "\n==========\n%s", prof.Print())
 		})
-		srv := &http.Server{Addr: statsAddr, Handler: mux, ReadHeaderTimeout: 5 * time.Second}
+		srv := &http.Server{Handler: mux, ReadHeaderTimeout: 5 * time.Second}
 		go func() {
-			if err := srv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
+			if err := srv.Serve(ln); err != nil && !errors.Is(err, http.ErrServerClosed) {
 				log.Printf("stats server: %v", err)
 			}
 		}()
@@ -942,11 +1051,10 @@ func run() int {
 			_ = srv.Shutdown(shutdownCtx)
 		}()
 		if !quiet {
-			log.Printf("Stats endpoint: http://%s/stats", statsAddr)
+			log.Printf("Stats endpoint: http://%s/stats", ln.Addr().String())
 		}
 	}
 
-	interval := time.Second / time.Duration(rps)
 	ticker := time.NewTicker(interval)
 	defer ticker.Stop()
 	monitor := time.NewTicker(time.Second)
@@ -965,6 +1073,12 @@ func run() int {
 	}
 	startTime := time.Now()
 
+	var sem chan struct{}
+	if maxConcurrency > 0 {
+		sem = make(chan struct{}, maxConcurrency)
+	}
+	var wg sync.WaitGroup
+
 LOOP:
 	for {
 		select {
@@ -975,10 +1089,26 @@ LOOP:
 				c.tick()
 			}
 		case <-ticker.C:
-			go c.hammer(ctx)
+			if sem != nil {
+				select {
+				case sem <- struct{}{}:
+				case <-ctx.Done():
+					break LOOP
+				}
+			}
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				if sem != nil {
+					defer func() { <-sem }()
+				}
+				c.hammer(ctx)
+			}()
 		}
 	}
 	endTime := time.Now()
+	runCancel()
+	wg.Wait()
 
 	if !quiet {
 		log.Println(pe("Stopping...", cDim))
@@ -996,7 +1126,7 @@ LOOP:
 			return exitSetup
 		}
 	} else {
-		c.report(os.Stdout, checks)
+		renderTextReport(os.Stdout, r, c.slowThreshold)
 	}
 
 	if jsonOut != "" {

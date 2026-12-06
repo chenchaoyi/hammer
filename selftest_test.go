@@ -87,6 +87,25 @@ func TestRunSelftest_badFlag(t *testing.T) {
 	}
 }
 
+func TestRunSelftest_outputFlag(t *testing.T) {
+	var code int
+	out := captureStdout(t, func() { code = runSelftest([]string{"-output", "json"}) })
+	if code != exitOK {
+		t.Fatalf("-output json exit=%d, want %d", code, exitOK)
+	}
+	var res struct {
+		Passed bool `json:"passed"`
+		Total  int  `json:"total"`
+	}
+	if err := json.Unmarshal([]byte(out), &res); err != nil || !res.Passed || res.Total < 7 {
+		t.Fatalf("unexpected -output json output: err=%v res=%+v\n%s", err, res, out)
+	}
+	_ = captureStdout(t, func() { code = runSelftest([]string{"-output", "yaml"}) })
+	if code != exitUsage {
+		t.Errorf("bad -output exit=%d, want %d", code, exitUsage)
+	}
+}
+
 // reportSelftest must surface failures with the FAIL exit code and detail line.
 func TestReportSelftest_failExitAndDetail(t *testing.T) {
 	results := []selftestResult{

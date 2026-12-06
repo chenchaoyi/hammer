@@ -32,6 +32,7 @@ type Call struct {
 	randomWeight float32
 	urlTmpl      *template.Template // nil when URL has no {{ }} placeholders
 	bodyTmpl     *template.Template
+	headerTmpls  map[string]*template.Template // nil when no header value has {{ }}
 
 	count       atomic.Int64
 	totalTimeNs atomic.Int64
@@ -68,6 +69,28 @@ func (c *Call) Render() (url, body string, err error) {
 		body = b.String()
 	}
 	return url, body, nil
+}
+
+// RenderHeaders returns the HTTP headers to send for one request, expanding
+// any {{ }} placeholders in header values. When no headers use templates,
+// c.Headers is returned directly with zero allocations.
+func (c *Call) RenderHeaders() (map[string]string, error) {
+	if len(c.headerTmpls) == 0 {
+		return c.Headers, nil
+	}
+	out := make(map[string]string, len(c.Headers))
+	for k, v := range c.Headers {
+		if tmpl, ok := c.headerTmpls[k]; ok {
+			var b bytes.Buffer
+			if err := tmpl.Execute(&b, nil); err != nil {
+				return nil, fmt.Errorf("render header %q template: %w", k, err)
+			}
+			out[k] = b.String()
+		} else {
+			out[k] = v
+		}
+	}
+	return out, nil
 }
 
 func (c *Call) String() string {
@@ -146,6 +169,20 @@ func LoadFromReader(r io.Reader) (*Profile, error) {
 				return nil, err
 			}
 		}
+		// Consume closing ']' and reject any trailing garbage.
+		endTok, err := dec.Token()
+		if err != nil {
+			return nil, err
+		}
+		if ed, ok := endTok.(json.Delim); !ok || ed != ']' {
+			return nil, fmt.Errorf("expected closing ']', got %v", endTok)
+		}
+		if extra, err := dec.Token(); err != io.EOF {
+			if err != nil {
+				return nil, err
+			}
+			return nil, fmt.Errorf("unexpected trailing token %v after JSON array", extra)
+		}
 	} else {
 		// Object-stream form. The peeked token was the opening '{' of the
 		// first object, so re-decode from the start rather than mid-object.
@@ -192,10 +229,17 @@ func SingleCall(method, url, body, ctype string, headers map[string]string) (*Pr
 // add normalizes, validates, compiles templates for, and appends a single
 // Call, accumulating its weight. It is the shared core of every loader.
 func (p *Profile) add(c *Call) error {
-	c.Method = strings.ToUpper(c.Method)
-	c.Type = strings.ToUpper(c.Type)
+	c.Method = strings.ToUpper(strings.TrimSpace(c.Method))
+	c.URL = strings.TrimSpace(c.URL)
+	c.Type = normalizeType(c.Type)
 	if c.Weight <= 0 {
 		return fmt.Errorf("call %s %s has non-positive weight", c.Method, c.URL)
+	}
+	if c.Method == "" {
+		return fmt.Errorf("call %s missing HTTP method", c.URL)
+	}
+	if c.URL == "" {
+		return fmt.Errorf("call %s missing URL", c.Method)
 	}
 	if t, err := compileTemplate("url", c.URL); err != nil {
 		return fmt.Errorf("URL template for %s %s: %w", c.Method, c.URL, err)
@@ -207,10 +251,37 @@ func (p *Profile) add(c *Call) error {
 	} else {
 		c.bodyTmpl = t
 	}
+	for k, v := range c.Headers {
+		t, err := compileTemplate("header:"+k, v)
+		if err != nil {
+			return fmt.Errorf("header %q template for %s %s: %w", k, c.Method, c.URL, err)
+		}
+		if t != nil {
+			if c.headerTmpls == nil {
+				c.headerTmpls = make(map[string]*template.Template)
+			}
+			c.headerTmpls[k] = t
+		}
+	}
 	p.totalWeight += c.Weight
 	c.randomWeight = p.totalWeight
 	p.calls = append(p.calls, c)
 	return nil
+}
+
+// normalizeType uppercases the built-in shorthand hints ("REST", "WWW") while
+// preserving the original casing of raw Content-Type values (e.g.
+// "application/xml" or "multipart/form-data; boundary=AbC").
+func normalizeType(s string) string {
+	s = strings.TrimSpace(s)
+	switch {
+	case strings.EqualFold(s, "REST"):
+		return "REST"
+	case strings.EqualFold(s, "WWW"):
+		return "WWW"
+	default:
+		return s
+	}
 }
 
 // NextCall picks a call according to its weight.
@@ -239,13 +310,23 @@ func (p *Profile) Print() string {
 // math/rand/v2 is used throughout: its top-level functions are
 // lock-free, so heavy templates do not serialize the load loop.
 var tmplFuncs = template.FuncMap{
-	"randInt":      func(n int) int { return rand.IntN(n) },
-	"randIntRange": func(lo, hi int) int { return lo + rand.IntN(hi-lo) },
-	"randString":   randString,
-	"uuid":         newUUIDv4,
-	"now":          func() int64 { return time.Now().Unix() },
-	"nowNano":      func() int64 { return time.Now().UnixNano() },
-	"pickOne":      pickOne,
+	"randInt": func(n int) (int, error) {
+		if n <= 0 {
+			return 0, fmt.Errorf("randInt requires n > 0, got %d", n)
+		}
+		return rand.IntN(n), nil
+	},
+	"randIntRange": func(lo, hi int) (int, error) {
+		if hi <= lo {
+			return 0, fmt.Errorf("randIntRange requires hi > lo, got [%d, %d)", lo, hi)
+		}
+		return lo + rand.IntN(hi-lo), nil
+	},
+	"randString": randString,
+	"uuid":       newUUIDv4,
+	"now":        func() int64 { return time.Now().Unix() },
+	"nowNano":    func() int64 { return time.Now().UnixNano() },
+	"pickOne":    pickOne,
 }
 
 func pickOne(args ...string) string {

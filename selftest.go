@@ -32,16 +32,17 @@ type selftestResult struct {
 // otherwise.
 func runSelftest(args []string) int {
 	fs := flag.NewFlagSet("selftest", flag.ContinueOnError)
-	asJSON := fs.Bool("json", false, "emit the results as JSON to stdout")
+	asJSON := fs.Bool("json", false, "emit the results as JSON to stdout (alias for -output json)")
+	output := fs.String("output", "text", "output format: text or json")
 	fs.Usage = func() {
 		fmt.Fprint(fs.Output(), `hammer selftest — smoke-test this binary with no external target
 
 Spins up an in-process HTTP server and drives the real load engine against it,
-verifying request accounting, status classification, SLO checks, and profile
-parsing. Exits 0 when every check passes, 1 otherwise.
+verifying request accounting, status classification, SLO checks, templating,
+and profile parsing. Exits 0 when every check passes, 1 otherwise.
 
 Usage:
-  hammer selftest [-json]
+  hammer selftest [-output json | -json]
 
 Options:
 `)
@@ -53,8 +54,15 @@ Options:
 		}
 		return exitUsage
 	}
+	switch *output {
+	case "text", "json":
+	default:
+		fmt.Fprintf(os.Stderr, "Error: -output must be \"text\" or \"json\", got %q\n", *output)
+		return exitUsage
+	}
+	wantJSON := *asJSON || *output == "json"
 
-	colorOut = colorEnabled(os.Stdout) && !*asJSON
+	colorOut = colorEnabled(os.Stdout) && !wantJSON
 
 	srv, captured := newSelftestServer()
 	defer srv.Close()
@@ -140,7 +148,26 @@ Options:
 			fmt.Sprintf("arrErr=%v streamErr=%v", errArr, errStream))
 	}
 
-	return reportSelftest(os.Stdout, results, *asJSON)
+	// 7. URL/body/header templates expand per request and Host header overrides req.Host.
+	{
+		captured.reset()
+		c := mustCounterFull("POST", srv.URL+"/echo?id={{ randInt 10000 }}",
+			`{"id":"{{ uuid }}"}`, "application/json",
+			map[string]string{
+				"X-Trace-Id": "{{ uuid }}",
+				"Host":       "selftest.example",
+			}, nil)
+		fireN(c, 2)
+		ok := !strings.Contains(captured.rawQuery(), "{{") &&
+			captured.traceID() != "" && !strings.Contains(captured.traceID(), "{{") &&
+			captured.host() == "selftest.example" &&
+			captured.contentType() == "application/json"
+		check("templates: URL/header expansion + Host override", ok,
+			fmt.Sprintf("query=%q trace=%q host=%q ct=%q",
+				captured.rawQuery(), captured.traceID(), captured.host(), captured.contentType()))
+	}
+
+	return reportSelftest(os.Stdout, results, wantJSON)
 }
 
 // fireN drives n requests synchronously through the real request path so the
@@ -191,23 +218,29 @@ type capturedReq struct {
 	mu      sync.Mutex
 	ct      string
 	authHdr string
+	trace   string
+	hostHdr string
+	query   string
 	bodyN   int
 }
 
 func (c *capturedReq) reset() {
 	c.mu.Lock()
-	c.ct, c.authHdr, c.bodyN = "", "", 0
+	c.ct, c.authHdr, c.trace, c.hostHdr, c.query, c.bodyN = "", "", "", "", "", 0
 	c.mu.Unlock()
 }
 
-func (c *capturedReq) set(ct, auth string, n int) {
+func (c *capturedReq) set(ct, auth, trace, host, query string, n int) {
 	c.mu.Lock()
-	c.ct, c.authHdr, c.bodyN = ct, auth, n
+	c.ct, c.authHdr, c.trace, c.hostHdr, c.query, c.bodyN = ct, auth, trace, host, query, n
 	c.mu.Unlock()
 }
 
 func (c *capturedReq) contentType() string { c.mu.Lock(); defer c.mu.Unlock(); return c.ct }
 func (c *capturedReq) auth() string        { c.mu.Lock(); defer c.mu.Unlock(); return c.authHdr }
+func (c *capturedReq) traceID() string     { c.mu.Lock(); defer c.mu.Unlock(); return c.trace }
+func (c *capturedReq) host() string        { c.mu.Lock(); defer c.mu.Unlock(); return c.hostHdr }
+func (c *capturedReq) rawQuery() string    { c.mu.Lock(); defer c.mu.Unlock(); return c.query }
 func (c *capturedReq) bodyLen() int        { c.mu.Lock(); defer c.mu.Unlock(); return c.bodyN }
 
 // newSelftestServer returns an in-process server with the handful of endpoints
@@ -233,7 +266,14 @@ func newSelftestServer() (*httptest.Server, *capturedReq) {
 	})
 	mux.HandleFunc("/echo", func(w http.ResponseWriter, r *http.Request) {
 		b, _ := io.ReadAll(r.Body)
-		captured.set(r.Header.Get("Content-Type"), r.Header.Get("Authorization"), len(b))
+		captured.set(
+			r.Header.Get("Content-Type"),
+			r.Header.Get("Authorization"),
+			r.Header.Get("X-Trace-Id"),
+			r.Host,
+			r.URL.RawQuery,
+			len(b),
+		)
 		w.Header().Set("Content-Type", "application/json")
 		io.WriteString(w, `{"ok":true}`)
 	})
