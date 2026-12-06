@@ -48,18 +48,38 @@ hammer -url https://api.example.com/health \
 
 ## 3. Common Patterns
 
-### Single endpoint with auth, headers, and templates
+### Single endpoint with auth, headers, file body, and templates
 
-Headers, URLs, and bodies support Go `text/template` functions (`uuid`, `randInt N`, `randIntRange LO HI`, `randString N`, `pickOne A B ...`, `now`, `nowNano`):
+Headers, URLs, and bodies support Go `text/template` functions (`uuid`, `randInt N`, `randIntRange LO HI`, `randString N`, `pickOne A B ...`, `now`, `nowNano`, `env "VAR"`, `seq`). Prefix `-body` with `@path` to read from a file:
 
 ```sh
-hammer -url 'https://api.example.com/v1/items/{{ randInt 10000 }}' \
+hammer -url 'https://api.example.com/v1/items/{{ seq }}' \
        -method POST \
        -content-type REST \
-       -header 'Authorization: Bearer TOKEN' \
+       -header 'Authorization: Bearer {{ env "API_TOKEN" }}' \
        -header 'X-Request-Id: {{ uuid }}' \
-       -body '{"name":"{{ randString 8 }}","region":"{{ pickOne \"us\" \"eu\" }}"}' \
-       -rps 30 -duration 10s -output json -quiet
+       -body @payload.json \
+       -warmup 3s -rps 30 -n 300 -drain 5s -output json -quiet
+```
+
+### Validate & preview requests before sending traffic (`-dry-run`)
+
+```sh
+cat profile.json | hammer -profile - -dry-run -output json
+```
+
+### Baseline vs current regression gate (`hammer compare`)
+
+Diff two `-json-out` reports and exit `1` on latency, throughput, or error-rate regression:
+
+```sh
+hammer compare \
+  -max-p95-regression 15% \
+  -max-p99-regression 20% \
+  -max-rps-drop 10% \
+  -max-error-delta 0.01 \
+  -output json \
+  baseline.json current.json
 ```
 
 ### Target virtual host behind an IP / Ingress
@@ -84,6 +104,9 @@ EOF
 
 ### Safety controls for fragile targets
 
+- `-warmup 5s`: warms caches/JIT/connections before recording metrics or evaluating SLOs.
+- `-n 200` / `-requests 200`: stops after an exact number of measured requests.
+- `-drain 5s`: gracefully waits for in-flight requests to finish after `-duration` ends.
 - `-max-concurrency 64`: caps in-flight requests so a slow server cannot pile up goroutines.
 - `-timeout 5s`: caps per-request latency.
 - `-no-redirect`: inspects 3xx responses directly without following `Location`.
@@ -96,8 +119,9 @@ Key fields in stdout JSON:
 - `sent`, `received`, `errors`, `canceled`, `error_rate`, `achieved_rps`
 - `status_codes`: `[{"code": 200, "count": ...}]`
 - `network_errors`: `[{"category": "timeout|conn|dns|tls|canceled|other", "count": ...}]`
+- `error_samples`: up to 5 deduplicated representative error messages with counts
 - `latency_ms`: `{samples, min, mean, p50, p90, p95, p99, max}`
-- `per_call`: per-endpoint count and `avg_rt_sec`
+- `per_call`: per-endpoint `name`, `method`, `url`, `count`, `errors`, `avg_rt_sec`, `p50_ms`, `p95_ms`, `p99_ms`
 - `checks`: `{passed, results: [{name, limit, actual, unit, ok, reason?}]}` (present when any `-max-*` flag is set)
 
 ## 5. Rules of Thumb

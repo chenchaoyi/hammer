@@ -2,6 +2,27 @@
 
 All notable changes to `hammer` are documented in this file.
 
+## [v1.6.0] - 2026-12-06
+
+### Added
+- `hammer compare [options] <baseline.json> <current.json>` subcommand to diff two JSON reports and gate CI/agents on latency regression (`-max-p50/p95/p99-regression`), throughput drop (`-max-rps-drop`), and error-rate delta (`-max-error-delta`), with both text and `-output json` output.
+- `-warmup <duration>` flag to send unrecorded warmup traffic before measuring metrics and evaluating SLOs.
+- `-requests` / `-n <count>` flag to stop after dispatching an exact number of measured requests.
+- `-drain <duration>` flag to gracefully wait for in-flight requests after `-duration` or `-requests` completes.
+- `-dry-run` flag (text and `-output json`) to validate profiles, check weights, and preview rendered requests without sending network traffic.
+- `-body @path` support to load request payloads from a file (use `@@` to send a literal `@` prefix).
+- Global `-header` flags now merge as default headers onto `-profile` calls (per-call headers take precedence).
+- Optional `Name` field on profile `Call` entries, plus per-call `errors`, `p50_ms`, `p95_ms`, and `p99_ms` metrics in both JSON and text reports.
+- New template functions: `{{ env "VAR" }}` and `{{ seq }}` (monotonic request sequence counter).
+- Representative `error_samples` (up to 5 deduplicated error messages with counts) in JSON and text reports.
+- JSON format support on live `/stats` endpoint (`?format=json` or `Accept: application/json`).
+- Explicit default `User-Agent: hammer/<version>` header (overridable via `-header` / profile `Headers`).
+
+### Fixed
+- Run the per-second progress monitor on its own goroutine so a saturated `-max-concurrency` semaphore never stalls live logging.
+- Include `Duration`, `RPS`, and `Errors` percentage in the human-readable text Summary.
+- Refactor `hammer.go` into focused files (`hammer.go`, `engine.go`, `report.go`, `slo.go`) for readability and maintainability.
+
 ## [v1.5.0] - 2026-12-06
 
 ### Fixed

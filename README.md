@@ -15,7 +15,8 @@ driven by humans **and AI agents** alike.
 
 - **Zero-config one-shot mode**: `hammer -url https://api/health -rps 50 -duration 10s` — no profile file to author first
 - **Machine-readable output**: `-output json` writes the full report to **stdout** (logs stay on stderr), so it pipes straight into `jq`
-- **SLO assertions + meaningful exit codes**: `-max-error-rate`, `-max-p50`, `-max-p95`, `-max-p99` turn a load test into a pass/fail check an agent can branch on (exit `1` = SLO violated)
+- **SLO assertions + baseline diffing**: `-max-error-rate`, `-max-p50`, `-max-p95`, `-max-p99`, and `hammer compare base.json curr.json` turn load tests into pass/fail regression gates (exit `1` = SLO/regression violated)
+- **Dry-run request preview**: `-dry-run` validates profiles and previews rendered URLs/headers/bodies without hitting the target
 - **Reads a profile from stdin**: `… | hammer -profile -` — generate traffic mixes on the fly without temp files
 - **Quiet by default for automation**: `-quiet` silences the live monitor; the live HTTP `/stats` port is **opt-in** (no surprise port binds in CI/sandboxes)
 - **Open Agent Skill & `AGENTS.md`**: ships with [skills/hammer/SKILL.md](skills/hammer/SKILL.md) and [AGENTS.md](AGENTS.md) so any agent (Codex, Antigravity, Cursor, Copilot, OpenCode, Claude, …) can use or contribute to `hammer` out of the box
@@ -23,16 +24,16 @@ driven by humans **and AI agents** alike.
 
 **Core engine**
 
-- **Constant-rate with optional concurrency cap**: drives a configurable RPS (`-rps`) with optional `-max-concurrency` protection
-- **Weighted traffic mix**: define multiple endpoints with relative weights in a JSON file
-- **Per-call headers & `Host` override**: set `Authorization`, API keys, `Host` (for virtual hosts behind an IP/ingress), and templated tracing headers per call
-- **URL / body / header templating**: `{{ uuid }}`, `{{ randInt 1000000 }}`, `{{ pickOne "us" "eu" }}` to avoid cache-hit skew
+- **Constant-rate with lifecycle controls**: drives a configurable RPS (`-rps`) with `-warmup`, `-requests`/`-n`, `-drain`, and optional `-max-concurrency` protection
+- **Weighted traffic mix**: define multiple endpoints (with optional `Name` labels) and relative weights in a JSON file
+- **Per-call headers & `Host` override**: set `Authorization`, API keys, `Host` (for virtual hosts behind an IP/ingress), and templated tracing headers per call; global `-header` flags apply as defaults in `-profile` mode
+- **URL / body / header templating**: `{{ uuid }}`, `{{ randInt 1000000 }}`, `{{ pickOne "us" "eu" }}`, `{{ env "API_TOKEN" }}`, `{{ seq }}` to avoid cache-hit skew; `-body @file` reads payloads from disk
 - **HTTP/2 & redirect control**: negotiates HTTP/2 over TLS by default; opt out of 3xx redirect following with `-no-redirect`
 - **Live monitor**: per-second `SendPS / ReceivePS / AvgRT / Pending / Err% / Slow%` log line
-- **Final report**: latency percentiles + per–status-code histogram + network-error categories
-- **Structured JSON report**: to stdout (`-output json`) or a file (`-json-out`) for CI / baseline diffing
+- **Final report**: latency percentiles + per-endpoint errors & p50/p95/p99 + status-code histogram + network-error categories & representative error samples
+- **Structured JSON report**: to stdout (`-output json`) or a file (`-json-out`) for CI / `hammer compare` baseline diffing
 - **TTY-aware color**: ANSI color in interactive terminals; byte-stable plain text for pipes, redirects, JSON, CI, and tests
-- **Optional HTTP stats endpoint**: `GET /stats` while running (`-stats-addr`)
+- **Optional HTTP stats endpoint**: `GET /stats` (text or `?format=json`) while running (`-stats-addr`)
 - **Graceful shutdown**: SIGINT/SIGTERM or `-duration`
 - **Per-request timeout**: stops slow servers from piling up goroutines
 
@@ -291,16 +292,20 @@ the SLO flags.
 | Flag             | Default | Description                                                            |
 |------------------|---------|------------------------------------------------------------------------|
 | `-method`        | `GET`   | HTTP method for `-url` mode                                            |
-| `-body`          | `""`    | Request body for `-url` mode (templating supported)                   |
+| `-body`          | `""`    | Request body for `-url` mode (templating supported; prefix `@path` to read from a file, `@@` to escape literal `@`) |
 | `-content-type`  | `""`    | Content-Type for `-url` mode: `REST`, `WWW`, or a raw value (applied for POST/PUT/PATCH or when a body is set) |
-| `-header`        | _(none)_| Header as `'Key: Value'`; repeatable (templating & `Host` supported)   |
+| `-header`        | _(none)_| Header as `'Key: Value'`; repeatable (templating & `Host` supported; merged as default headers in `-profile` mode) |
 
 ### Load & reporting
 
 | Flag               | Default | Description                                                              |
 |--------------------|---------|--------------------------------------------------------------------------|
 | `-rps`             | `100`   | Target requests per second                                               |
-| `-duration`        | `0`     | Total run time (e.g. `30s`, `5m`); `0` runs until `Ctrl+C`               |
+| `-duration`        | `0`     | Total measurement run time (e.g. `30s`, `5m`); `0` runs until `-requests` or `Ctrl+C` |
+| `-requests` / `-n` | `0`     | Stop after dispatching this many measured requests; `0` means unlimited  |
+| `-warmup`          | `0`     | Warmup duration before recording metrics and evaluating SLOs             |
+| `-drain`           | `0`     | Graceful drain timeout for in-flight requests after duration/requests ends |
+| `-dry-run`         | `false` | Validate profile and preview rendered requests without sending traffic   |
 | `-timeout`         | `30s`   | Per-request HTTP timeout                                                 |
 | `-slow`            | `1s`    | Log + count responses slower than this threshold                         |
 | `-max-concurrency` | `0`     | Cap in-flight requests; `0` means unlimited                              |
@@ -309,7 +314,7 @@ the SLO flags.
 | `-quiet`           | `false` | Suppress the per-second progress monitor and info logs                   |
 | `-json-out`        | `""`    | Also write the structured JSON report to this file path                  |
 | `-ok`              | `""`    | Extra status codes treated as success (e.g. `-ok "404,409"`). 2xx and 3xx are always OK. |
-| `-stats-addr`      | `""`    | Address for the live `/stats` HTTP endpoint; empty (default) disables it |
+| `-stats-addr`      | `""`    | Address for the live `/stats` HTTP endpoint (text or `?format=json`); empty disables it |
 | `-proxy`           | `""`    | HTTP proxy URL, e.g. `http://127.0.0.1:8888`                             |
 | `-insecure`        | `false` | Skip TLS certificate verification                                        |
 | `-debug`           | `false` | Verbose request/response logging (one log line per request)              |
@@ -371,12 +376,13 @@ to a file or generating them line by line:
 
 | Field     | Required | Description                                                                |
 |-----------|----------|----------------------------------------------------------------------------|
+| `Name`    | no       | Optional endpoint label (e.g. `"create-order"`) shown in per-call reports  |
 | `Weight`  | yes      | Positive float; selection probability is `Weight / sum(Weight)`            |
 | `Method`  | yes      | HTTP method (`GET`, `POST`, `PUT`, `PATCH`, `DELETE`, …)                   |
 | `URL`     | yes      | Full request URL including scheme                                          |
 | `Body`    | no       | Request body string (used for `POST`/`PUT`/`PATCH`)                        |
 | `Type`    | no       | Content-Type hint for write methods (see below)                            |
-| `Headers` | no       | Map of HTTP headers sent with this call; overrides the `Type`-inferred Content-Type if specified |
+| `Headers` | no       | Map of HTTP headers sent with this call; overrides the `Type`-inferred Content-Type and global `-header` defaults |
 
 ### URL / Body / Header templating
 
@@ -403,6 +409,8 @@ Functions available inside `{{ }}`:
 | `pickOne A B C ...`           | One of the provided string arguments, chosen at random |
 | `now`                         | Current Unix time in seconds (int64)                   |
 | `nowNano`                     | Current Unix time in nanoseconds (int64)               |
+| `env NAME`                    | Value of environment variable `NAME` (`os.Getenv`)     |
+| `seq`                         | Monotonically increasing int64 counter (`1, 2, 3, …`)  |
 
 Templates are compiled once when the profile is loaded; if a field has no `{{` it's used as a plain string with zero per-request overhead. Bad templates fail loudly at load time, not at request time.
 
@@ -413,13 +421,28 @@ Templates are compiled once when the profile is loaded; if a field has no `{{` i
 - any other non-empty value is used as the Content-Type directly (e.g. `"application/xml"`)
 - omitted / empty → no Content-Type header is set
 
+## Baseline comparison (`hammer compare`)
+
+Diff two `-json-out` reports and optionally gate CI/agents on latency, throughput,
+or error-rate regressions:
+
+```shell
+hammer compare baseline.json current.json
+hammer compare -max-p99-regression 15% -max-rps-drop 10% -max-error-delta 0.01 \
+               -output json baseline.json current.json
+```
+
+Exits `0` when all configured regression checks pass, `1` when a regression is
+detected, `2` on invalid flags, and `3` if a report file cannot be read/parsed.
+
 ## Live monitoring
 
 The live `/stats` endpoint is **opt-in**. Start it by passing an address:
 
 ```shell
 ./hammer -url https://httpbin.org/get -duration 1m -stats-addr :9001 &
-curl http://localhost:9001/stats
+curl http://localhost:9001/stats              # plain text
+curl 'http://localhost:9001/stats?format=json' # structured JSON
 ```
 
 It stays off by default so automated/CI runs never bind a port they didn't ask for.
@@ -547,7 +570,10 @@ To dry-run the release build without publishing or tagging, trigger the `release
 ## Layout
 
 ```
-hammer.go              # CLI, load loop, metrics, SLO checks, reporting
+hammer.go              # CLI entrypoint, flags, dry-run, load loop orchestration
+engine.go              # Counter, HTTP client, request execution, error samples, monitor
+report.go              # text/JSON reporting, per-call metrics, live /stats handler
+slo.go                 # SLO evaluation and `hammer compare` baseline diffing
 color.go               # TTY-gated ANSI color helpers
 selftest.go            # `hammer selftest` in-process smoke test
 update.go              # `hammer update` self-updater with mirror fallback

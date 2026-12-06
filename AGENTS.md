@@ -8,11 +8,14 @@ Shared engineering instructions for any coding agent or human contributor workin
 
 ## Architecture & Layout
 
-- `hammer.go` — CLI entrypoint, flag parsing, load loop, metrics accounting, SLO evaluation, text/JSON reporting, live `/stats` server.
+- `hammer.go` — CLI entrypoint, subcommand dispatch (`update`, `selftest`, `compare`, `version`, `help`), flag parsing, `-dry-run`, warmup/requests/drain load loop.
+- `engine.go` — `Counter`, HTTP transport/client, per-request execution, error classification & `error_samples`, live `tick()` monitor.
+- `report.go` — `JSONReport`, text/JSON summary rendering, per-call latency/error breakdown, live `/stats` handler (text + JSON).
+- `slo.go` — SLO threshold evaluation and `hammer compare` baseline regression diffing.
 - `color.go` — TTY-gated ANSI color helpers (`NO_COLOR` / `TERM=dumb` aware). Plain mode must stay byte-stable.
 - `selftest.go` — `hammer selftest` in-process smoke test (no network required).
 - `update.go` — `hammer update` self-updater with GitHub release lookup, mirror fallback, checksum verification, and atomic replacement.
-- `profile/profile.go` — weighted traffic profile parser (JSON array and object stream) + `text/template` expansion for URL, Body, and Headers.
+- `profile/profile.go` — weighted traffic profile parser (JSON array and object stream), `Name`/per-call metrics, global default headers, and `text/template` expansion (`uuid`, `randInt`, `randIntRange`, `randString`, `pickOne`, `now`, `nowNano`, `env`, `seq`).
 - `profiles/` — example traffic profiles (valid JSON arrays).
 - `cmd/testserver/` — tiny local HTTP server for manual benchmarking.
 - `install.sh` — POSIX `sh` installer with mirror fallback, archive/checksum validation, and atomic install.
