@@ -25,13 +25,14 @@ jobs:
 
       - uses: actions/setup-go@v7
         with:
-          go-version-file: go.mod
+          go-version: stable
           check-latest: true
 
       - name: go vet
         run: go vet ./...
 
       - name: go test (race + cover)
+        shell: bash
         run: go test -race -count=1 -coverprofile=coverage.out ./...
 
       - name: coverage floor check
@@ -58,7 +59,7 @@ jobs:
 
       - uses: actions/setup-go@v7
         with:
-          go-version-file: go.mod
+          go-version: stable
           check-latest: true
 
       - name: enforce zero external Go dependencies
