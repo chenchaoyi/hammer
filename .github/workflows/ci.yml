@@ -5,6 +5,10 @@ on:
     branches: [master]
   pull_request:
 
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/master' }}
+
 permissions:
   contents: read
 
@@ -28,7 +32,15 @@ jobs:
         run: go vet ./...
 
       - name: go test (race + cover)
-        run: go test -race -count=1 -cover ./...
+        run: go test -race -count=1 -coverprofile=coverage.out ./...
+
+      - name: coverage floor check
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          total="$(go tool cover -func=coverage.out | awk '/^total:/ {gsub("%", "", $3); print $3}')"
+          echo "Total statement coverage: ${total}%"
+          awk -v cov="$total" 'BEGIN { if (cov + 0 < 75.0) { printf "Coverage %.1f%% is below 75.0%% floor\n", cov; exit 1 } }'
 
       - name: go build & selftest smoke
         shell: bash
@@ -39,7 +51,7 @@ jobs:
           "./hammer${ext}" selftest -output json
 
   lint:
-    name: format / shellcheck / goreleaser
+    name: format / zero-deps / fuzz / release-snapshot
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
@@ -48,6 +60,18 @@ jobs:
         with:
           go-version-file: go.mod
           check-latest: true
+
+      - name: enforce zero external Go dependencies
+        run: |
+          mods="$(go list -m all)"
+          echo "$mods"
+          count="$(printf '%s\n' "$mods" | wc -l | tr -d ' ')"
+          if [ "$count" -ne 1 ]; then
+            echo "Error: hammer must remain stdlib-only (zero external dependencies), found $count modules"
+            exit 1
+          fi
+          go mod tidy
+          git diff --exit-code go.mod
 
       - name: gofmt check
         run: |
@@ -61,8 +85,37 @@ jobs:
       - name: shellcheck install.sh
         run: shellcheck install.sh
 
+      - name: short fuzz regression smoke
+        run: |
+          go test -run='^$' -fuzz='^FuzzFromCurl$' -fuzztime=3s .
+          go test -run='^$' -fuzz='^FuzzCheckExpectJSON$' -fuzztime=3s .
+          go test -run='^$' -fuzz='^FuzzParseStages$' -fuzztime=3s .
+          go test -run='^$' -fuzz='^FuzzLoadFromReader$' -fuzztime=3s ./profile
+          go test -run='^$' -fuzz='^FuzzLoadDataCSV$' -fuzztime=3s ./profile
+
+      - name: govulncheck (stdlib CVE scan)
+        run: go run golang.org/x/vuln/cmd/govulncheck@latest ./...
+
       - name: validate .goreleaser.yaml
         uses: goreleaser/goreleaser-action@v7
         with:
           version: '~> v2'
           args: check
+
+      - name: GoReleaser snapshot & install.sh e2e smoke
+        uses: goreleaser/goreleaser-action@v7
+        with:
+          version: '~> v2'
+          args: release --snapshot --clean --skip=publish
+
+      - name: verify install.sh against snapshot artifacts
+        run: |
+          install_dir="$(mktemp -d)"
+          HAMMER_DOWNLOAD_BASE="file://$PWD/dist" \
+          HAMMER_INSTALL_DIR="$install_dir" \
+          HAMMER_OS=linux \
+          HAMMER_ARCH=amd64 \
+          sh ./install.sh
+          "$install_dir/hammer" version
+          "$install_dir/hammer" selftest -output json
+          rm -rf "$install_dir"

@@ -21,6 +21,7 @@ import (
 	"time"
 	"unicode/utf8"
 
+	"github.com/chenchaoyi/hammer/internal/hist"
 	"github.com/chenchaoyi/hammer/profile"
 )
 
@@ -776,5 +777,172 @@ func TestPBT_TruncateUTF8AndFlags(t *testing.T) {
 	c.hammer(context.Background())
 	if ae, _ := gotAE.Load().(string); ae != "" {
 		t.Fatalf("expected empty Accept-Encoding with disableCompression=true, got %q", ae)
+	}
+}
+
+// TestPBT_AdaptiveProbeConvergence is a model-based PBT verifying that
+// runAdaptiveSearch (exponential doubling + binary search) ALWAYS converges
+// within `precision` of any monotonic threshold `trueLimit` in O(log N) steps.
+func TestPBT_AdaptiveProbeConvergence(t *testing.T) {
+	rng := rand.New(rand.NewPCG(20261208, 4242))
+
+	for iter := 0; iter < 500; iter++ {
+		startRPS := 1 + rng.IntN(100)
+		maxRPS := startRPS + rng.IntN(50000)
+		precision := 1 + rng.IntN(200)
+		// trueLimit ranges from below startRPS (0) up to above maxRPS.
+		trueLimit := rng.IntN(maxRPS + 500)
+
+		steps := 0
+		maxSafe, breaking, err := runAdaptiveSearch(startRPS, maxRPS, precision, func(rps int) (bool, error) {
+			steps++
+			return rps <= trueLimit, nil
+		}, nil)
+		if err != nil {
+			t.Fatalf("iter %d unexpected err: %v", iter, err)
+		}
+
+		switch {
+		case trueLimit < startRPS:
+			if maxSafe != 0 || breaking != startRPS || steps != 1 {
+				t.Fatalf("iter %d (start=%d max=%d lim=%d): got safe=%d break=%d steps=%d",
+					iter, startRPS, maxRPS, trueLimit, maxSafe, breaking, steps)
+			}
+		case trueLimit >= maxRPS:
+			if maxSafe != maxRPS || breaking != 0 {
+				t.Fatalf("iter %d (start=%d max=%d lim=%d): expected full pass, got safe=%d break=%d",
+					iter, startRPS, maxRPS, trueLimit, maxSafe, breaking)
+			}
+		default:
+			if !(maxSafe <= trueLimit && trueLimit < breaking) {
+				t.Fatalf("iter %d (start=%d max=%d prec=%d lim=%d): bracket violated safe=%d break=%d",
+					iter, startRPS, maxRPS, precision, trueLimit, maxSafe, breaking)
+			}
+			if breaking-maxSafe > precision {
+				t.Fatalf("iter %d (start=%d max=%d prec=%d lim=%d): gap %d > precision %d (safe=%d break=%d)",
+					iter, startRPS, maxRPS, precision, trueLimit, breaking-maxSafe, precision, maxSafe, breaking)
+			}
+		}
+
+		// Exact O(log N) step bound: doubling takes <= ceil(log2(max/start))+2,
+		// binary search takes <= ceil(log2(max/precision))+2.
+		maxDoubling := int(math.Ceil(math.Log2(float64(maxRPS)/float64(startRPS)+1))) + 2
+		maxBinary := int(math.Ceil(math.Log2(float64(maxRPS)/float64(precision)+1))) + 2
+		maxSteps := maxDoubling + maxBinary
+		if steps > maxSteps {
+			t.Fatalf("iter %d (start=%d max=%d prec=%d): took %d steps > O(log N) bound %d",
+				iter, startRPS, maxRPS, precision, steps, maxSteps)
+		}
+	}
+}
+
+// TestPBT_LiveStatsAndMetricsConsistency scrapes /stats (text + JSON) and
+// /metrics (Prometheus) concurrently with active load workers under -race.
+func TestPBT_LiveStatsAndMetricsConsistency(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte("ok"))
+	}))
+	defer srv.Close()
+
+	prof, err := profile.SingleCall("GET", srv.URL, "", "", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	c, err := newCounter(prof, 5*time.Second, time.Second, "", false, false, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.Close()
+	c.quiet = true
+
+	start := time.Now()
+	statsH := statsHandler(c, func() time.Time { return start }, 100, "live-pbt")
+	metricsH := metricsHandler(c)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	wp := newWorkerPool(4, func(rec bool) { c.hammerRequest(ctx, rec) })
+
+	var scraperWg sync.WaitGroup
+	stopScrapers := make(chan struct{})
+	scraperWg.Add(1)
+	go func() {
+		defer scraperWg.Done()
+		for {
+			select {
+			case <-stopScrapers:
+				return
+			default:
+				// Scrape /stats?format=json
+				rec := httptest.NewRecorder()
+				statsH(rec, httptest.NewRequest("GET", "/stats?format=json", nil))
+				var rep JSONReport
+				if err := json.Unmarshal(rec.Body.Bytes(), &rep); err != nil {
+					t.Errorf("live /stats?format=json invalid JSON: %v", err)
+					return
+				}
+				if rep.ErrorRate < 0 || rep.ErrorRate > 1 || math.IsNaN(rep.ErrorRate) {
+					t.Errorf("live /stats invalid ErrorRate: %v", rep.ErrorRate)
+					return
+				}
+				// Scrape /metrics
+				mrec := httptest.NewRecorder()
+				metricsH(mrec, httptest.NewRequest("GET", "/metrics", nil))
+				body := mrec.Body.String()
+				if !strings.Contains(body, "hammer_requests_sent_total") || strings.Contains(body, "NaN") || strings.Contains(body, "Inf") {
+					t.Errorf("live /metrics invalid payload:\n%s", body)
+					return
+				}
+			}
+		}
+	}()
+
+	for i := 0; i < 60; i++ {
+		wp.Submit(ctx, true)
+	}
+	wp.WaitTasks()
+	close(stopScrapers)
+	scraperWg.Wait()
+	wp.Close()
+	cancel()
+}
+
+// TestGuardrail_HotPathAllocations locks in zero-allocation invariants on our
+// performance-critical hot paths so future changes cannot silently regress them.
+func TestGuardrail_HotPathAllocations(t *testing.T) {
+	// 1. Spilled lock-free histogram Record must allocate 0 objects.
+	tr := hist.New()
+	for i := 0; i < 17000; i++ {
+		tr.Record(float64(i%100) + 0.5)
+	}
+	if allocs := testing.AllocsPerRun(500, func() {
+		tr.Record(12.34)
+	}); allocs != 0 {
+		t.Fatalf("hist.Tracker.Record (spilled) allocs=%.1f, want 0", allocs)
+	}
+
+	// 2. Single-call Profile.NextCall and static RenderRequest must allocate 0 objects.
+	prof, err := profile.SingleCall("GET", "https://example.com/health", "", "", map[string]string{"X-Test": "1"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if allocs := testing.AllocsPerRun(500, func() {
+		c := prof.NextCall()
+		_, _, _, _ = c.RenderRequest(nil)
+	}); allocs != 0 {
+		t.Fatalf("static NextCall+RenderRequest allocs=%.1f, want 0", allocs)
+	}
+
+	// 3. workerPool.Submit on an already-warmed worker must allocate 0 objects.
+	wp := newWorkerPool(2, func(bool) {})
+	defer wp.Close()
+	ctx := context.Background()
+	wp.Submit(ctx, true)
+	wp.WaitTasks()
+	if allocs := testing.AllocsPerRun(200, func() {
+		wp.Submit(ctx, true)
+		wp.WaitTasks()
+	}); allocs != 0 {
+		t.Fatalf("workerPool.Submit allocs=%.1f, want 0", allocs)
 	}
 }

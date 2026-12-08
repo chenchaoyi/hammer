@@ -19,10 +19,6 @@ func percentile(sorted []float64, q float64) float64 {
 	return hist.ExactPercentile(sorted, q)
 }
 
-func (c *Counter) statusBreakdown() string {
-	return c.statusBreakdownWith(po)
-}
-
 func (c *Counter) statusBreakdownPlain() string {
 	return c.statusBreakdownWith(noColor)
 }
@@ -61,10 +57,6 @@ func (c *Counter) statusBreakdownWith(colorize colorFunc) string {
 		fmt.Fprintf(&b, "  %s\n", colorize("(none)", cDim))
 	}
 	return b.String()
-}
-
-func (c *Counter) netErrBreakdown() string {
-	return c.netErrBreakdownWith(po)
 }
 
 func (c *Counter) netErrBreakdownPlain() string {

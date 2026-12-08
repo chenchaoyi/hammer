@@ -78,6 +78,7 @@ Options:
 		c := mustCounter(srv.URL+"/ok", nil)
 		fireN(c, 50)
 		r := c.buildJSONReport(time.Time{}, time.Time{}, 0, "selftest")
+		c.Close()
 		ok := r.Sent == 50 && r.Received == 50 && r.Errors == 0 &&
 			r.ErrorRate == 0 && r.LatencyMs.Samples == 50 && statusCount(r, 200) == 50
 		check("load: 200 OK accounting", ok,
@@ -90,6 +91,7 @@ Options:
 		c := mustCounter(srv.URL+"/status?code=500", nil)
 		fireN(c, 20)
 		r := c.buildJSONReport(time.Time{}, time.Time{}, 0, "selftest")
+		c.Close()
 		ok := r.Errors == 20 && r.Received == 0 && r.ErrorRate == 1 && statusCount(r, 500) == 20
 		check("errors: 5xx counted as failures", ok,
 			fmt.Sprintf("errors=%d received=%d rate=%.2f code500=%d",
@@ -101,6 +103,7 @@ Options:
 		c := mustCounter(srv.URL+"/status?code=404", map[int]bool{404: true})
 		fireN(c, 10)
 		r := c.buildJSONReport(time.Time{}, time.Time{}, 0, "selftest")
+		c.Close()
 		ok := r.Received == 10 && r.Errors == 0 && r.ErrorRate == 0 && statusCount(r, 404) == 10
 		check("extra-ok: -ok code suppresses error", ok,
 			fmt.Sprintf("received=%d errors=%d code404=%d", r.Received, r.Errors, statusCount(r, 404)))
@@ -112,6 +115,7 @@ Options:
 		c := mustCounter(srv.URL+"/slow", nil)
 		fireN(c, 10)
 		r := c.buildJSONReport(time.Time{}, time.Time{}, 0, "selftest")
+		c.Close()
 		strict := thresholds{maxErrorRate: -1, maxP95: time.Millisecond}.evaluate(r)
 		loose := thresholds{maxErrorRate: -1, maxP95: 10 * time.Second}.evaluate(r)
 		ok := strict != nil && !strict.Passed && loose != nil && loose.Passed
@@ -129,6 +133,7 @@ Options:
 		c := mustCounterFull("POST", srv.URL+"/echo", `{"x":1}`, "REST",
 			map[string]string{"Authorization": "Bearer selftest"}, nil)
 		fireN(c, 3)
+		c.Close()
 		ok := captured.contentType() == "application/json; charset=utf-8" &&
 			captured.auth() == "Bearer selftest" && captured.bodyLen() > 0
 		check("request: headers + content-type propagate", ok,
@@ -158,6 +163,7 @@ Options:
 				"Host":       "selftest.example",
 			}, nil)
 		fireN(c, 2)
+		c.Close()
 		ok := !strings.Contains(captured.rawQuery(), "{{") &&
 			captured.traceID() != "" && !strings.Contains(captured.traceID(), "{{") &&
 			captured.host() == "selftest.example" &&
@@ -172,11 +178,74 @@ Options:
 		c := mustCounter(srv.URL+"/ok?seq={{ seq }}", nil)
 		fireN(c, 5)
 		r := c.buildJSONReport(time.Now().Add(-time.Second), time.Now(), 10, "selftest")
+		c.Close()
 		ok := len(r.PerCall) == 1 && r.PerCall[0].Count == 5 && r.PerCall[0].Errors == 0 &&
 			r.PerCall[0].P95Ms >= 0 && r.AchievedRPS > 0
 		check("per-call: latency percentiles + seq template", ok,
 			fmt.Sprintf("calls=%d count=%d errs=%d p95=%.2fms rps=%.2f",
 				len(r.PerCall), r.PerCall[0].Count, r.PerCall[0].Errors, r.PerCall[0].P95Ms, r.AchievedRPS))
+	}
+
+	// 9. Structured JSON & substring response assertions pass and fail as expected.
+	{
+		profPass, _ := profile.SingleCall("POST", srv.URL+"/echo", `{"x":1}`, "REST", nil)
+		profPass.ApplyDefaultJSONAssertions(map[string]string{"ok": "true"})
+		profPass.ApplyDefaultAssertions(`"ok":true`, `"error"`)
+		cPass, _ := newCounter(profPass, 30*time.Second, time.Second, "", false, false, nil)
+		cPass.quiet = true
+		fireN(cPass, 3)
+		rPass := cPass.buildJSONReport(time.Time{}, time.Time{}, 0, "selftest")
+		cPass.Close()
+
+		profFail, _ := profile.SingleCall("POST", srv.URL+"/echo", `{"x":1}`, "REST", nil)
+		profFail.ApplyDefaultJSONAssertions(map[string]string{"ok": "false"})
+		cFail, _ := newCounter(profFail, 30*time.Second, time.Second, "", false, false, nil)
+		cFail.quiet = true
+		fireN(cFail, 3)
+		rFail := cFail.buildJSONReport(time.Time{}, time.Time{}, 0, "selftest")
+		cFail.Close()
+
+		ok := rPass.Received == 3 && rPass.Errors == 0 &&
+			rFail.Received == 0 && rFail.Errors == 3 && len(rFail.ErrorSamples) > 0
+		check("assertions: ExpectJSON & ExpectContains pass/fail", ok,
+			fmt.Sprintf("passRecv=%d failErr=%d samples=%d", rPass.Received, rFail.Errors, len(rFail.ErrorSamples)))
+	}
+
+	// 10. Worker pool + pooled httptrace keep-alive reuse works concurrently.
+	{
+		c := mustCounter(srv.URL+"/ok", nil)
+		ctx := context.Background()
+		wp := newWorkerPool(4, func(rec bool) { c.hammerRequest(ctx, rec) })
+		for i := 0; i < 20; i++ {
+			wp.Submit(ctx, true)
+		}
+		wp.WaitTasks()
+		wp.Close()
+		r := c.buildJSONReport(time.Now().Add(-time.Second), time.Now(), 20, "selftest")
+		c.Close()
+		reused := int64(0)
+		if r.TimingMs != nil {
+			reused = r.TimingMs.ReusedConns
+		}
+		ok := r.Sent == 20 && r.Received == 20 && r.Errors == 0 && r.TimingMs != nil && reused > 0
+		check("engine: workerPool + httptrace keep-alive reuse", ok,
+			fmt.Sprintf("sent=%d recv=%d reused=%d", r.Sent, r.Received, reused))
+	}
+
+	// 11. from-curl parsing and compare regression detection work end-to-end.
+	{
+		toks, err1 := splitShellWords(`curl -X POST 'https://api.example.com/v1/items' -H 'Authorization: Bearer t' -d '{"a":1}'`)
+		parsed, err2 := parseCurlTokens(toks)
+		base := &JSONReport{AchievedRPS: 100, LatencyMs: LatencyReport{Samples: 10, P99: 10}}
+		curr := &JSONReport{AchievedRPS: 100, LatencyMs: LatencyReport{Samples: 10, P99: 20}}
+		comp := buildCompareReport("base.json", "curr.json", base, curr, compareThresholds{
+			maxP50RegressionPct: -1, maxP95RegressionPct: -1, maxP99RegressionPct: 15,
+			maxRPSDropPct: -1, maxErrorDelta: -1,
+		})
+		ok := err1 == nil && err2 == nil && parsed != nil && parsed.Call.Method == "POST" &&
+			comp.Checks != nil && !comp.Checks.Passed
+		check("subcommands: from-curl parse + compare regression gate", ok,
+			fmt.Sprintf("curlErr=%v/%v compPassed=%v", err1, err2, comp.Checks != nil && comp.Checks.Passed))
 	}
 
 	return reportSelftest(os.Stdout, results, wantJSON)

@@ -357,50 +357,15 @@ Options:
 	}
 
 	if adaptive {
-		// Phase 1: exponential doubling until first failure or maxRPS.
-		low, high := 0, 0
-		for cur := startRPS; cur <= maxRPS && parentCtx.Err() == nil; {
-			passed, err := evalStep(cur)
-			if err != nil {
-				fmt.Fprintf(os.Stderr, "Error: init step: %v\n", err)
-				return exitSetup
-			}
-			if passed {
-				low = cur
-				rep.MaxSafeRPS = cur
-				if cur == maxRPS {
-					break
-				}
-				next := cur * 2
-				if next > maxRPS {
-					next = maxRPS
-				}
-				cur = next
-			} else {
-				high = cur
-				rep.BreakingRPS = cur
-				break
-			}
+		maxSafe, breaking, err := runAdaptiveSearch(startRPS, maxRPS, precision, evalStep, func() bool {
+			return parentCtx.Err() != nil
+		})
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "Error: init step: %v\n", err)
+			return exitSetup
 		}
-		// Phase 2: binary search between last passing RPS (low) and first failing RPS (high).
-		for low > 0 && high-low > precision && parentCtx.Err() == nil {
-			mid := low + (high-low)/2
-			if mid <= low || mid >= high {
-				break
-			}
-			passed, err := evalStep(mid)
-			if err != nil {
-				fmt.Fprintf(os.Stderr, "Error: init step: %v\n", err)
-				return exitSetup
-			}
-			if passed {
-				low = mid
-				rep.MaxSafeRPS = mid
-			} else {
-				high = mid
-				rep.BreakingRPS = mid
-			}
-		}
+		rep.MaxSafeRPS = maxSafe
+		rep.BreakingRPS = breaking
 	} else {
 		for curRPS := startRPS; curRPS <= maxRPS && parentCtx.Err() == nil; curRPS += stepRPS {
 			passed, err := evalStep(curRPS)
@@ -432,6 +397,56 @@ Options:
 		return exitChecks
 	}
 	return exitOK
+}
+
+// runAdaptiveSearch performs exponential doubling from startRPS up to maxRPS
+// until the first failing RPS, then binary-searches between the last passing
+// RPS (low) and first failing RPS (high) until high-low <= precision.
+func runAdaptiveSearch(startRPS, maxRPS, precision int, eval func(int) (bool, error), shouldStop func() bool) (maxSafe, breaking int, err error) {
+	if precision <= 0 {
+		precision = 1
+	}
+	stopped := func() bool {
+		return shouldStop != nil && shouldStop()
+	}
+
+	low, high := 0, 0
+	for cur := startRPS; cur <= maxRPS && !stopped(); {
+		passed, e := eval(cur)
+		if e != nil {
+			return low, high, e
+		}
+		if passed {
+			low = cur
+			if cur == maxRPS {
+				break
+			}
+			next := cur * 2
+			if next <= cur || next > maxRPS {
+				next = maxRPS
+			}
+			cur = next
+		} else {
+			high = cur
+			break
+		}
+	}
+	for low > 0 && high-low > precision && !stopped() {
+		mid := low + (high-low)/2
+		if mid <= low || mid >= high {
+			break
+		}
+		passed, e := eval(mid)
+		if e != nil {
+			return low, high, e
+		}
+		if passed {
+			low = mid
+		} else {
+			high = mid
+		}
+	}
+	return low, high, nil
 }
 
 func runProbeStep(parentCtx context.Context, c *Counter, rps int, dur, drain time.Duration, maxConc int, record bool) *JSONReport {

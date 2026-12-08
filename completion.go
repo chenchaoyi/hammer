@@ -207,6 +207,7 @@ _hammer() {
     '-ok[extra OK status codes]:codes:' \
     '-expect-body-contains[require substring in response body]:text:' \
     '-expect-body-not-contains[forbid substring in response body]:text:' \
+    '*-expect-json[JSON field assertion path=value]:expr:' \
     '-max-error-rate[SLO max error rate]:fraction:' \
     '-max-p50[SLO max p50 latency]:duration:' \
     '-max-p95[SLO max p95 latency]:duration:' \
