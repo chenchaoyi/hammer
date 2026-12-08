@@ -43,6 +43,7 @@ func BenchmarkHammer_Localhost(b *testing.B) {
 	if err != nil {
 		b.Fatal(err)
 	}
+	defer c.Close()
 	c.quiet = true
 	ctx := context.Background()
 
@@ -50,4 +51,68 @@ func BenchmarkHammer_Localhost(b *testing.B) {
 	for i := 0; i < b.N; i++ {
 		c.hammer(ctx)
 	}
+}
+
+func BenchmarkHammer_Localhost_NoTrace(b *testing.B) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer srv.Close()
+
+	prof, err := profile.SingleCall("GET", srv.URL, "", "", nil)
+	if err != nil {
+		b.Fatal(err)
+	}
+	c, err := newCounterWithOptions(prof, 5*time.Second, time.Second, transportOptions{
+		disableTrace:       true,
+		disableCompression: true,
+	}, false, nil)
+	if err != nil {
+		b.Fatal(err)
+	}
+	defer c.Close()
+	c.quiet = true
+	ctx := context.Background()
+
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		c.hammer(ctx)
+	}
+}
+
+func BenchmarkHammer_Localhost_WithJSONAssertion(b *testing.B) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"code":0,"data":{"status":"ok"}}`))
+	}))
+	defer srv.Close()
+
+	prof, err := profile.SingleCall("GET", srv.URL, "", "", nil)
+	if err != nil {
+		b.Fatal(err)
+	}
+	prof.ApplyDefaultJSONAssertions(map[string]string{"code": "0", "data.status": "ok"})
+	c, err := newCounter(prof, 5*time.Second, time.Second, "", false, false, nil)
+	if err != nil {
+		b.Fatal(err)
+	}
+	defer c.Close()
+	c.quiet = true
+	ctx := context.Background()
+
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		c.hammer(ctx)
+	}
+}
+
+func BenchmarkWorkerPool_Dispatch(b *testing.B) {
+	wp := newWorkerPool(4, func(bool) {})
+	defer wp.Close()
+	ctx := context.Background()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		wp.Submit(ctx, true)
+	}
+	wp.WaitTasks()
 }

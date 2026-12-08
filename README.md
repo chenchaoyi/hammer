@@ -110,7 +110,7 @@ hammer selftest -output json    # offline end-to-end smoke test (no external tar
 
 ### Key capabilities at a glance
 
-- **High-scale engine**: O(1) bounded-memory hybrid latency histogram (exact up to 16,384 samples, ~24 KB log-linear buckets beyond), high-precision deadline pacing, `httptrace` phase breakdown (`dns`/`conn`/`tls`/`ttfb`/`transfer`), and byte throughput (`MB/s`).
+- **High-scale engine**: Reusable bounded/elastic worker pool, pre-parsed static requests, pooled `httptrace` & body-assertion buffers, lock-free O(1) hybrid latency histogram (exact up to 16,384 samples, ~36 KB log-linear buckets beyond), high-precision sub-ms deadline pacing, and peak-RPS flags (`-no-trace`, `-disable-compression`).
 - **Per-endpoint visibility**: per-call `name`, `count`, `errors`, `avg_rt_sec`, `p50_ms`/`p95_ms`/`p99_ms`, plus deduplicated `error_samples`.
 - **TTY-aware presentation**: colorized output + ASCII latency distribution histogram in interactive terminals; byte-stable plain text for pipes, CI, `NO_COLOR`, and tests.
 
@@ -150,7 +150,8 @@ git push origin v1.7.0
 
 ```
 hammer.go              # CLI entrypoint, grouped help, dry-run, load loop orchestration
-engine.go              # HTTP client/mTLS, request execution, httptrace, assertions, error samples
+engine.go              # HTTP client/mTLS, prepared requests, pooled httptrace & assertions
+worker.go              # Reusable bounded/elastic worker pool (0-alloc dispatch)
 pacer.go               # High-precision deadline pacer, -ramp-up, and -stages schedules
 report.go              # Text/JSON reporting, TTY ASCII histogram, /stats & Prometheus /metrics
 slo.go                 # SLO threshold evaluation and `hammer compare`

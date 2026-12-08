@@ -58,7 +58,7 @@ _hammer_completions() {
   subcmd="${COMP_WORDS[1]}"
 
   local subcmds="compare probe from-curl selftest update completion version help"
-  local main_flags="-url -profile -method -body -content-type -header -data -rps -duration -requests -n -warmup -ramp-up -stages -drain -max-concurrency -timeout -slow -proxy -insecure -http1 -disable-keepalive -no-redirect -cert -key -cacert -ok -expect-body-contains -expect-body-not-contains -expect-json -max-error-rate -max-p50 -max-p95 -max-p99 -output -json-out -stats-addr -dry-run -quiet -debug -version -h"
+  local main_flags="-url -profile -method -body -content-type -header -data -rps -duration -requests -n -warmup -ramp-up -stages -drain -max-concurrency -timeout -slow -proxy -insecure -http1 -disable-keepalive -disable-compression -no-trace -no-redirect -cert -key -cacert -ok -expect-body-contains -expect-body-not-contains -expect-json -max-error-rate -max-p50 -max-p95 -max-p99 -output -json-out -stats-addr -dry-run -quiet -debug -version -h"
 
   if [[ ${COMP_CWORD} -eq 1 && ${cur} != -* ]]; then
     COMPREPLY=( $(compgen -W "${subcmds}" -- "${cur}") )
@@ -71,7 +71,7 @@ _hammer_completions() {
       return 0
       ;;
     probe)
-      COMPREPLY=( $(compgen -W "-url -profile -method -body -content-type -header -data -start-rps -step-rps -max-rps -adaptive -precision -step-duration -warmup -drain -timeout -max-concurrency -ok -expect-body-contains -expect-body-not-contains -expect-json -max-error-rate -max-p50 -max-p95 -max-p99 -output -json -quiet -h" -- "${cur}") )
+      COMPREPLY=( $(compgen -W "-url -profile -method -body -content-type -header -data -start-rps -step-rps -max-rps -adaptive -precision -step-duration -warmup -drain -timeout -max-concurrency -disable-compression -no-trace -ok -expect-body-contains -expect-body-not-contains -expect-json -max-error-rate -max-p50 -max-p95 -max-p99 -output -json -quiet -h" -- "${cur}") )
       return 0
       ;;
     from-curl)
@@ -198,6 +198,8 @@ _hammer() {
     '-insecure[skip TLS verification]' \
     '-http1[force HTTP/1.1]' \
     '-disable-keepalive[disable keep-alive]' \
+    '-disable-compression[disable automatic gzip decompression]' \
+    '-no-trace[disable per-request httptrace hooks]' \
     '-no-redirect[do not follow 3xx redirects]' \
     '-cert[client TLS cert PEM]:file:_files' \
     '-key[client TLS key PEM]:file:_files' \
@@ -242,5 +244,7 @@ complete -c hammer -o stages -d "Staged schedule rps:dur,..."
 complete -c hammer -o drain -d "Graceful drain timeout"
 complete -c hammer -o output -xa "text json" -d "Output format"
 complete -c hammer -o dry-run -d "Preview requests without sending traffic"
+complete -c hammer -o disable-compression -d "Disable automatic gzip decompression"
+complete -c hammer -o no-trace -d "Disable per-request httptrace hooks"
 complete -c hammer -o quiet -d "Suppress progress logs"
 `

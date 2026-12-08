@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"crypto/tls"
 	"crypto/x509"
@@ -20,6 +21,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+	"unicode/utf8"
 
 	"github.com/chenchaoyi/hammer/internal/hist"
 	"github.com/chenchaoyi/hammer/profile"
@@ -51,9 +53,137 @@ var netErrCategoryNames = [...]string{
 }
 
 const (
-	maxErrorSamples   = 5
-	maxInspectBodyLen = 1 << 20 // 1 MiB cap when inspecting body for assertions
+	maxErrorSamples     = 5
+	maxInspectBodyLen   = 1 << 20 // 1 MiB cap when inspecting body for assertions
+	maxPooledInspectCap = 64 << 10
 )
+
+// inspectBufPool reuses response body inspection buffers for assertions/debug.
+var inspectBufPool = sync.Pool{
+	New: func() any {
+		return bytes.NewBuffer(make([]byte, 0, 4096))
+	},
+}
+
+// reqTrace consolidates per-request httptrace state and pre-bound callbacks
+// into one poolable struct, eliminating ~15 heap allocations per request on
+// steady-state keep-alive connections.
+type reqTrace struct {
+	trace        httptrace.ClientTrace
+	dnsStartNs   atomic.Int64
+	dnsDurNs     atomic.Int64
+	connStartNs  atomic.Int64
+	connDurNs    atomic.Int64
+	tlsStartNs   atomic.Int64
+	tlsDurNs     atomic.Int64
+	wroteReqNs   atomic.Int64
+	firstByteNs  atomic.Int64
+	ttfbDurNs    atomic.Int64
+	gotConnCount atomic.Int32
+	reused       atomic.Bool
+	wasIdle      atomic.Bool
+}
+
+var reqTracePool = sync.Pool{
+	New: func() any {
+		rt := &reqTrace{}
+		rt.trace = httptrace.ClientTrace{
+			DNSStart:             rt.onDNSStart,
+			DNSDone:              rt.onDNSDone,
+			ConnectStart:         rt.onConnectStart,
+			ConnectDone:          rt.onConnectDone,
+			TLSHandshakeStart:    rt.onTLSStart,
+			TLSHandshakeDone:     rt.onTLSDone,
+			GotConn:              rt.onGotConn,
+			WroteRequest:         rt.onWroteRequest,
+			GotFirstResponseByte: rt.onFirstByte,
+		}
+		return rt
+	},
+}
+
+func acquireReqTrace() *reqTrace {
+	rt := reqTracePool.Get().(*reqTrace)
+	rt.dnsStartNs.Store(0)
+	rt.dnsDurNs.Store(0)
+	rt.connStartNs.Store(0)
+	rt.connDurNs.Store(0)
+	rt.tlsStartNs.Store(0)
+	rt.tlsDurNs.Store(0)
+	rt.wroteReqNs.Store(0)
+	rt.firstByteNs.Store(0)
+	rt.ttfbDurNs.Store(0)
+	rt.gotConnCount.Store(0)
+	rt.reused.Store(false)
+	rt.wasIdle.Store(false)
+	return rt
+}
+
+func (rt *reqTrace) onDNSStart(httptrace.DNSStartInfo) {
+	rt.dnsStartNs.Store(time.Now().UnixNano())
+}
+
+func (rt *reqTrace) onDNSDone(httptrace.DNSDoneInfo) {
+	if s := rt.dnsStartNs.Load(); s > 0 {
+		if d := time.Now().UnixNano() - s; d > 0 {
+			rt.dnsDurNs.Add(d)
+		}
+	}
+}
+
+func (rt *reqTrace) onConnectStart(_, _ string) {
+	rt.connStartNs.Store(time.Now().UnixNano())
+}
+
+func (rt *reqTrace) onConnectDone(_, _ string, err error) {
+	if err == nil {
+		if s := rt.connStartNs.Load(); s > 0 {
+			if d := time.Now().UnixNano() - s; d > 0 {
+				rt.connDurNs.Add(d)
+			}
+		}
+	}
+}
+
+func (rt *reqTrace) onTLSStart() {
+	rt.tlsStartNs.Store(time.Now().UnixNano())
+}
+
+func (rt *reqTrace) onTLSDone(_ tls.ConnectionState, err error) {
+	if err == nil {
+		if s := rt.tlsStartNs.Load(); s > 0 {
+			if d := time.Now().UnixNano() - s; d > 0 {
+				rt.tlsDurNs.Add(d)
+			}
+		}
+	}
+}
+
+func (rt *reqTrace) onGotConn(info httptrace.GotConnInfo) {
+	rt.gotConnCount.Add(1)
+	rt.reused.Store(info.Reused)
+	rt.wasIdle.Store(info.WasIdle)
+}
+
+func (rt *reqTrace) onWroteRequest(httptrace.WroteRequestInfo) {
+	rt.wroteReqNs.Store(time.Now().UnixNano())
+}
+
+func (rt *reqTrace) onFirstByte() {
+	now := time.Now().UnixNano()
+	rt.firstByteNs.Store(now)
+	if s := rt.wroteReqNs.Load(); s > 0 && now > s {
+		rt.ttfbDurNs.Store(now - s)
+	}
+}
+
+// preparedCall caches a pre-parsed static http.Request template (URL, headers,
+// Host, Content-Type, User-Agent) so static requests skip url.Parse and
+// per-request header map allocations.
+type preparedCall struct {
+	baseReq         *http.Request
+	staticBodyBytes []byte
+}
 
 // ErrorSample captures a deduplicated representative failure message and how
 // many times it was observed during the run.
@@ -94,24 +224,33 @@ func classifyErr(err error) netErrCategory {
 
 // transportOptions configures the HTTP client/transport layer.
 type transportOptions struct {
-	proxyURL         string
-	insecureTLS      bool
-	http1Only        bool
-	disableKeepAlive bool
-	certFile         string
-	keyFile          string
-	caCertFile       string
+	proxyURL           string
+	insecureTLS        bool
+	http1Only          bool
+	disableKeepAlive   bool
+	disableCompression bool
+	disableTrace       bool
+	maxConcurrency     int
+	certFile           string
+	keyFile            string
+	caCertFile         string
+	sharedTransport    *http.Transport // optional pre-built transport (e.g. reused across probe steps)
 }
 
 type Counter struct {
+	// Hot per-request atomics separated by cache-line padding to reduce false sharing.
 	sentCount     atomic.Int64
+	_             [56]byte
 	recvCount     atomic.Int64 // 2xx/3xx or extra-OK responses (passing assertions)
+	_             [56]byte
 	errCount      atomic.Int64 // network errors + non-OK status codes + assertion failures
 	canceledCount atomic.Int64 // requests canceled (usually shutdown); not in errCount
 	slowCount     atomic.Int64
+	_             [40]byte
 	totalTimeNs   atomic.Int64
 	bytesSent     atomic.Int64
 	bytesRecv     atomic.Int64
+	_             [40]byte
 
 	// httptrace phase timing accumulators (nanoseconds + sample counts).
 	dnsNs         atomic.Int64
@@ -142,20 +281,19 @@ type Counter struct {
 
 	latency *hist.Tracker
 
-	client  *http.Client
-	profile *profile.Profile
-	debug   bool
-	quiet   bool // suppress per-response "Slow response" lines
+	client        *http.Client
+	ownsTransport bool
+	profile       *profile.Profile
+	defaultUA     string
+	disableTrace  bool
+	singleCall    *profile.Call
+	singlePrep    *preparedCall
+	prepared      map[*profile.Call]*preparedCall
+	debug         bool
+	quiet         bool // suppress per-response "Slow response" lines
 }
 
-func newCounter(p *profile.Profile, timeout, slow time.Duration, proxyURL string, insecureTLS, debug bool, extraOK map[int]bool) (*Counter, error) {
-	return newCounterWithOptions(p, timeout, slow, transportOptions{
-		proxyURL:    proxyURL,
-		insecureTLS: insecureTLS,
-	}, debug, extraOK)
-}
-
-func newCounterWithOptions(p *profile.Profile, timeout, slow time.Duration, opts transportOptions, debug bool, extraOK map[int]bool) (*Counter, error) {
+func buildTransport(opts transportOptions) (*http.Transport, error) {
 	tlsCfg := &tls.Config{InsecureSkipVerify: opts.insecureTLS}
 	if opts.certFile != "" || opts.keyFile != "" {
 		if opts.certFile == "" || opts.keyFile == "" {
@@ -182,11 +320,21 @@ func newCounterWithOptions(p *profile.Profile, timeout, slow time.Duration, opts
 		tlsCfg.RootCAs = pool
 	}
 
+	maxIdlePerHost := 1024
+	if opts.maxConcurrency > maxIdlePerHost {
+		maxIdlePerHost = opts.maxConcurrency
+	}
+	maxIdle := 4096
+	if maxIdlePerHost*2 > maxIdle {
+		maxIdle = maxIdlePerHost * 2
+	}
+
 	tr := &http.Transport{
 		DisableKeepAlives:   opts.disableKeepAlive,
+		DisableCompression:  opts.disableCompression,
 		ForceAttemptHTTP2:   !opts.http1Only,
-		MaxIdleConns:        4096,
-		MaxIdleConnsPerHost: 1024,
+		MaxIdleConns:        maxIdle,
+		MaxIdleConnsPerHost: maxIdlePerHost,
 		IdleConnTimeout:     90 * time.Second,
 		TLSClientConfig:     tlsCfg,
 	}
@@ -201,14 +349,138 @@ func newCounterWithOptions(p *profile.Profile, timeout, slow time.Duration, opts
 		}
 		tr.Proxy = http.ProxyURL(u)
 	}
-	return &Counter{
+	return tr, nil
+}
+
+func newCounter(p *profile.Profile, timeout, slow time.Duration, proxyURL string, insecureTLS, debug bool, extraOK map[int]bool) (*Counter, error) {
+	return newCounterWithOptions(p, timeout, slow, transportOptions{
+		proxyURL:    proxyURL,
+		insecureTLS: insecureTLS,
+	}, debug, extraOK)
+}
+
+func newCounterWithOptions(p *profile.Profile, timeout, slow time.Duration, opts transportOptions, debug bool, extraOK map[int]bool) (*Counter, error) {
+	tr := opts.sharedTransport
+	ownsTransport := false
+	if tr == nil {
+		var err error
+		tr, err = buildTransport(opts)
+		if err != nil {
+			return nil, err
+		}
+		ownsTransport = true
+	}
+
+	defaultUA := "hammer/" + version
+	c := &Counter{
 		client:        &http.Client{Transport: tr, Timeout: timeout},
+		ownsTransport: ownsTransport,
 		profile:       p,
 		slowThreshold: slow,
 		extraOKCodes:  extraOK,
 		latency:       hist.New(),
+		defaultUA:     defaultUA,
+		disableTrace:  opts.disableTrace,
 		debug:         debug,
-	}, nil
+	}
+	if p != nil {
+		calls := p.Calls()
+		if len(calls) == 1 {
+			c.singleCall = calls[0]
+			c.singlePrep = buildPreparedCall(calls[0], defaultUA)
+		} else if len(calls) > 1 {
+			c.prepared = make(map[*profile.Call]*preparedCall, len(calls))
+			for _, call := range calls {
+				if prep := buildPreparedCall(call, defaultUA); prep != nil {
+					c.prepared[call] = prep
+				}
+			}
+		}
+	}
+	return c, nil
+}
+
+// Close releases idle HTTP connections owned by this Counter's transport.
+func (c *Counter) Close() {
+	if c != nil && c.ownsTransport && c.client != nil {
+		c.client.CloseIdleConnections()
+	}
+}
+
+func buildPreparedCall(call *profile.Call, defaultUA string) *preparedCall {
+	if call == nil || call.HasURLTemplate() || call.HasHeaderTemplates() || call.StaticURL() == nil {
+		return nil
+	}
+	hdrList := call.StaticHeaders()
+	hasCustomCT := false
+	for _, kv := range hdrList {
+		if strings.EqualFold(kv.Key, "Content-Type") {
+			hasCustomCT = true
+			break
+		}
+	}
+	// If body is templated on a non-write method with a Type hint and no
+	// explicit Content-Type header, Content-Type depends on whether the
+	// rendered body is non-empty, so defer to the dynamic request builder.
+	if call.HasBodyTemplate() && !hasCustomCT && call.Type != "" &&
+		call.Method != "PATCH" && call.Method != "PUT" && call.Method != "POST" {
+		return nil
+	}
+	req, err := http.NewRequest(call.Method, call.URL, nil)
+	if err != nil {
+		return nil
+	}
+	applyRequestHeaders(req, call.Method, call.Type, call.Body != "", defaultUA, hdrList)
+	prep := &preparedCall{baseReq: req}
+	if !call.HasBodyTemplate() && call.Body != "" {
+		prep.staticBodyBytes = []byte(call.Body)
+	}
+	return prep
+}
+
+func applyRequestHeaders(req *http.Request, method, ctype string, hasBody bool, defaultUA string, hdrList []profile.HeaderKV) {
+	req.Header.Set("User-Agent", defaultUA)
+	if method == "PATCH" || method == "PUT" || method == "POST" || hasBody {
+		switch ctype {
+		case "REST":
+			req.Header.Set("Content-Type", "application/json; charset=utf-8")
+		case "WWW":
+			req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+		case "":
+			// no default
+		default:
+			req.Header.Set("Content-Type", ctype)
+		}
+	}
+	if len(hdrList) == 0 {
+		return
+	}
+	if len(hdrList) == 1 {
+		kv := hdrList[0]
+		if strings.EqualFold(kv.Key, "Host") {
+			req.Host = kv.Value
+			return
+		}
+		canon := http.CanonicalHeaderKey(kv.Key)
+		req.Header.Del(canon)
+		req.Header.Add(kv.Key, kv.Value)
+		return
+	}
+	// Apply per-call / CLI headers, preserving repeatable multi-value headers
+	// while still overriding default User-Agent and auto-inferred Content-Type.
+	cleared := make(map[string]bool, len(hdrList))
+	for _, kv := range hdrList {
+		if strings.EqualFold(kv.Key, "Host") {
+			req.Host = kv.Value
+			continue
+		}
+		canon := http.CanonicalHeaderKey(kv.Key)
+		if !cleared[canon] {
+			req.Header.Del(canon)
+			cleared[canon] = true
+		}
+		req.Header.Add(kv.Key, kv.Value)
+	}
 }
 
 // disableRedirects configures the HTTP client to return 3xx responses directly
@@ -226,13 +498,23 @@ func (c *Counter) isOK(statusCode int) bool {
 	return c.extraOKCodes[statusCode]
 }
 
+func truncateUTF8(s string, maxBytes int) string {
+	if len(s) <= maxBytes {
+		return s
+	}
+	// Walk backward from maxBytes to the start of the last complete UTF-8 rune.
+	cut := maxBytes
+	for cut > 0 && !utf8.RuneStart(s[cut]) {
+		cut--
+	}
+	return s[:cut] + "..."
+}
+
 func (c *Counter) recordErrorSample(cat netErrCategory, msg string) {
 	if cat == netErrCanceled || msg == "" {
 		return
 	}
-	if len(msg) > 200 {
-		msg = msg[:200] + "..."
-	}
+	msg = truncateUTF8(msg, 200)
 	catName := netErrCategoryNames[cat]
 	key := catName + "\x00" + msg
 
@@ -304,113 +586,59 @@ func (c *Counter) hammerRequest(ctx context.Context, record bool) {
 		return
 	}
 
-	var reqBody io.Reader
-	if body != "" {
-		reqBody = strings.NewReader(body)
-	}
 	reqCtx := ctx
-	var (
-		dnsStartNs, dnsDurNs    atomic.Int64
-		connStartNs, connDurNs  atomic.Int64
-		tlsStartNs, tlsDurNs    atomic.Int64
-		wroteReqNs, firstByteNs atomic.Int64
-		ttfbDurNs               atomic.Int64
-		reused                  atomic.Bool
-	)
-	if record {
-		trace := &httptrace.ClientTrace{
-			DNSStart: func(httptrace.DNSStartInfo) {
-				dnsStartNs.Store(time.Now().UnixNano())
-			},
-			DNSDone: func(httptrace.DNSDoneInfo) {
-				if s := dnsStartNs.Load(); s > 0 {
-					if d := time.Now().UnixNano() - s; d > 0 {
-						dnsDurNs.Add(d)
-					}
-				}
-			},
-			ConnectStart: func(_, _ string) {
-				connStartNs.Store(time.Now().UnixNano())
-			},
-			ConnectDone: func(_, _ string, err error) {
-				if err == nil {
-					if s := connStartNs.Load(); s > 0 {
-						if d := time.Now().UnixNano() - s; d > 0 {
-							connDurNs.Add(d)
-						}
-					}
-				}
-			},
-			TLSHandshakeStart: func() {
-				tlsStartNs.Store(time.Now().UnixNano())
-			},
-			TLSHandshakeDone: func(_ tls.ConnectionState, err error) {
-				if err == nil {
-					if s := tlsStartNs.Load(); s > 0 {
-						if d := time.Now().UnixNano() - s; d > 0 {
-							tlsDurNs.Add(d)
-						}
-					}
-				}
-			},
-			GotConn: func(info httptrace.GotConnInfo) {
-				reused.Store(info.Reused)
-			},
-			WroteRequest: func(httptrace.WroteRequestInfo) {
-				wroteReqNs.Store(time.Now().UnixNano())
-			},
-			GotFirstResponseByte: func() {
-				now := time.Now().UnixNano()
-				firstByteNs.Store(now)
-				if s := wroteReqNs.Load(); s > 0 && now > s {
-					ttfbDurNs.Store(now - s)
-				}
-			},
-		}
-		reqCtx = httptrace.WithClientTrace(ctx, trace)
+	var rt *reqTrace
+	if record && !c.disableTrace {
+		rt = acquireReqTrace()
+		reqCtx = httptrace.WithClientTrace(ctx, &rt.trace)
 	}
 
-	req, err := http.NewRequestWithContext(reqCtx, method, u, reqBody)
-	if err != nil {
-		if record {
-			c.errCount.Add(1)
-			c.netErrCounts[netErrOther].Add(1)
-			call.RecordError()
-			c.recordErrorSample(netErrOther, err.Error())
-		}
-		if c.debug {
-			log.Printf("build request: %v", err)
-		}
-		return
+	var prep *preparedCall
+	if call == c.singleCall {
+		prep = c.singlePrep
+	} else if c.prepared != nil {
+		prep = c.prepared[call]
 	}
 
-	req.Header.Set("User-Agent", "hammer/"+version)
-	if method == "PATCH" || method == "PUT" || method == "POST" || body != "" {
-		switch ctype {
-		case "REST":
-			req.Header.Set("Content-Type", "application/json; charset=utf-8")
-		case "WWW":
-			req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
-		case "":
-			// no default
-		default:
-			req.Header.Set("Content-Type", ctype)
+	var req *http.Request
+	if prep != nil {
+		req = prep.baseReq.WithContext(reqCtx)
+		if body != "" {
+			if prep.staticBodyBytes != nil {
+				b := prep.staticBodyBytes
+				req.Body = io.NopCloser(bytes.NewReader(b))
+				req.ContentLength = int64(len(b))
+				req.GetBody = func() (io.ReadCloser, error) {
+					return io.NopCloser(bytes.NewReader(b)), nil
+				}
+			} else {
+				s := body
+				req.Body = io.NopCloser(strings.NewReader(s))
+				req.ContentLength = int64(len(s))
+				req.GetBody = func() (io.ReadCloser, error) {
+					return io.NopCloser(strings.NewReader(s)), nil
+				}
+			}
 		}
-	}
-	// Apply per-call / CLI headers, preserving repeatable multi-value headers
-	// while still overriding default User-Agent and auto-inferred Content-Type.
-	cleared := map[string]bool{}
-	for _, kv := range hdrList {
-		if strings.EqualFold(kv.Key, "Host") {
-			req.Host = kv.Value
-			continue
+	} else {
+		var reqBody io.Reader
+		if body != "" {
+			reqBody = strings.NewReader(body)
 		}
-		canon := http.CanonicalHeaderKey(kv.Key)
-		if !cleared[canon] {
-			req.Header.Del(canon)
-			cleared[canon] = true
+		req, err = http.NewRequestWithContext(reqCtx, method, u, reqBody)
+		if err != nil {
+			if record {
+				c.errCount.Add(1)
+				c.netErrCounts[netErrOther].Add(1)
+				call.RecordError()
+				c.recordErrorSample(netErrOther, err.Error())
+			}
+			if c.debug {
+				log.Printf("build request: %v", err)
+			}
+			return
 		}
-		req.Header.Add(kv.Key, kv.Value)
+		applyRequestHeaders(req, method, ctype, body != "", c.defaultUA, hdrList)
 	}
 
 	if record && len(body) > 0 {
@@ -442,18 +670,27 @@ func (c *Counter) hammerRequest(ctx context.Context, record bool) {
 
 	// Drain & close body so keep-alive can reuse the connection.
 	var (
-		inspectedBody string
-		bodyBytes     int64
+		inspectBuf *bytes.Buffer
+		inspected  []byte
+		bodyBytes  int64
 	)
 	if c.debug || call.HasBodyAssertions() {
-		data, _ := io.ReadAll(io.LimitReader(res.Body, maxInspectBodyLen))
+		inspectBuf = inspectBufPool.Get().(*bytes.Buffer)
+		inspectBuf.Reset()
+		n, _ := io.Copy(inspectBuf, io.LimitReader(res.Body, maxInspectBodyLen))
 		rest, _ := io.Copy(io.Discard, res.Body)
-		bodyBytes = int64(len(data)) + rest
-		inspectedBody = string(data)
+		bodyBytes = n + rest
+		inspected = inspectBuf.Bytes()
 		if c.debug {
 			log.Printf("Req: %s %s\nReq Body: %s\nRes: %s\nRes Body: %s",
-				method, u, body, res.Status, inspectedBody)
+				method, u, body, res.Status, string(inspected))
 		}
+		defer func() {
+			if inspectBuf.Cap() <= maxPooledInspectCap {
+				inspectBuf.Reset()
+				inspectBufPool.Put(inspectBuf)
+			}
+		}()
 	} else {
 		bodyBytes, _ = io.Copy(io.Discard, res.Body)
 	}
@@ -467,32 +704,41 @@ func (c *Counter) hammerRequest(ctx context.Context, record bool) {
 	}
 
 	c.bytesRecv.Add(bodyBytes)
-	if d := dnsDurNs.Load(); d > 0 {
-		c.dnsNs.Add(d)
-		c.dnsCount.Add(1)
-	}
-	if d := connDurNs.Load(); d > 0 {
-		c.connNs.Add(d)
-		c.connCount.Add(1)
-	}
-	if d := tlsDurNs.Load(); d > 0 {
-		c.tlsNs.Add(d)
-		c.tlsCount.Add(1)
-	}
-	if d := ttfbDurNs.Load(); d > 0 {
-		c.ttfbNs.Add(d)
-		c.ttfbCount.Add(1)
-	}
-	if fb := firstByteNs.Load(); fb > 0 {
-		transferDur := doneTime.UnixNano() - fb
-		if transferDur < 0 {
-			transferDur = 0
+	if rt != nil {
+		if d := rt.dnsDurNs.Load(); d > 0 {
+			c.dnsNs.Add(d)
+			c.dnsCount.Add(1)
 		}
-		c.transferNs.Add(transferDur)
-		c.transferCount.Add(1)
-	}
-	if reused.Load() {
-		c.reusedConns.Add(1)
+		if d := rt.connDurNs.Load(); d > 0 {
+			c.connNs.Add(d)
+			c.connCount.Add(1)
+		}
+		if d := rt.tlsDurNs.Load(); d > 0 {
+			c.tlsNs.Add(d)
+			c.tlsCount.Add(1)
+		}
+		if d := rt.ttfbDurNs.Load(); d > 0 {
+			c.ttfbNs.Add(d)
+			c.ttfbCount.Add(1)
+		}
+		if fb := rt.firstByteNs.Load(); fb > 0 {
+			transferDur := doneTime.UnixNano() - fb
+			if transferDur < 0 {
+				transferDur = 0
+			}
+			c.transferNs.Add(transferDur)
+			c.transferCount.Add(1)
+		}
+		reused := rt.reused.Load()
+		if reused {
+			c.reusedConns.Add(1)
+		}
+		// Only recycle rt when exactly one idle keep-alive connection was reused
+		// synchronously with no dial/DNS/TLS hooks started (and no redirects/retries).
+		if rt.gotConnCount.Load() == 1 && reused && rt.wasIdle.Load() &&
+			rt.dnsStartNs.Load() == 0 && rt.connStartNs.Load() == 0 && rt.tlsStartNs.Load() == 0 {
+			reqTracePool.Put(rt)
+		}
 	}
 
 	if sc := res.StatusCode; sc >= 100 && sc < len(c.statusCounts) {
@@ -512,7 +758,7 @@ func (c *Counter) hammerRequest(ctx context.Context, record bool) {
 		return
 	}
 
-	if call.ExpectContains != "" && !strings.Contains(inspectedBody, call.ExpectContains) {
+	if call.ExpectContains != "" && !bytes.Contains(inspected, []byte(call.ExpectContains)) {
 		msg := fmt.Sprintf("response body missing %q", call.ExpectContains)
 		if c.debug {
 			log.Printf("assertion failed for %s %s: %s", method, u, msg)
@@ -523,7 +769,7 @@ func (c *Counter) hammerRequest(ctx context.Context, record bool) {
 		c.recordErrorSample(netErrAssertion, msg)
 		return
 	}
-	if call.ExpectNotContains != "" && strings.Contains(inspectedBody, call.ExpectNotContains) {
+	if call.ExpectNotContains != "" && bytes.Contains(inspected, []byte(call.ExpectNotContains)) {
 		msg := fmt.Sprintf("response body contained forbidden %q", call.ExpectNotContains)
 		if c.debug {
 			log.Printf("assertion failed for %s %s: %s", method, u, msg)
@@ -535,7 +781,7 @@ func (c *Counter) hammerRequest(ctx context.Context, record bool) {
 		return
 	}
 	if len(call.ExpectJSON) > 0 {
-		if jerr := checkExpectJSON(inspectedBody, call.ExpectJSON); jerr != nil {
+		if jerr := checkExpectJSONBytes(inspected, call.ExpectJSON); jerr != nil {
 			msg := jerr.Error()
 			if c.debug {
 				log.Printf("assertion failed for %s %s: %s", method, u, msg)
@@ -565,7 +811,11 @@ func (c *Counter) hammerRequest(ctx context.Context, record bool) {
 // every dot-separated field path (e.g. "code", "data.status", "items.0.id")
 // against its expected string value.
 func checkExpectJSON(body string, expectations map[string]string) error {
-	dec := json.NewDecoder(strings.NewReader(body))
+	return checkExpectJSONBytes([]byte(body), expectations)
+}
+
+func checkExpectJSONBytes(body []byte, expectations map[string]string) error {
+	dec := json.NewDecoder(bytes.NewReader(body))
 	dec.UseNumber()
 	var root any
 	if err := dec.Decode(&root); err != nil {

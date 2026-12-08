@@ -2,6 +2,26 @@
 
 All notable changes to `hammer` are documented in this file.
 
+## [v1.9.0] - 2026-12-08
+
+### Performance
+- **Reusable bounded/elastic worker pool (`worker.go`)**: replaces per-request goroutine spawning in both `hammer` and `hammer probe` with zero-allocation worker reuse (`0 B/op, 0 allocs/op` per dispatch).
+- **Pre-parsed static requests & zero-alloc profile hot paths**: static `Call` entries pre-parse `*url.URL`, pre-sort `headerList`, and reuse a pre-built `http.Request` template (`User-Agent`, `Content-Type`, `Host`, multi-value headers); `Profile.NextCall()` fast-paths single-call profiles; `execTemplate` pools `*bytes.Buffer`; `newUUIDv4()` uses stack `[36]byte` + `hex.Encode` (template rendering `-35%` bytes, `-37.5%` allocs).
+- **Pooled `httptrace` & body-assertion buffers**: consolidates per-request `httptrace` closures into a single race-safe `sync.Pool`-backed `reqTrace` (reused on synchronous keep-alive hits, cutting traced localhost allocs by `20 allocs/op` / `-22.5%`); pools response inspection buffers with zero-copy `bytes.Contains` and `checkExpectJSONBytes`.
+- **Shared transport across `hammer probe` steps & explicit connection cleanup**: `hammer probe` reuses one `http.Transport` across warmup and all steps and closes idle connections cleanly on exit via `Counter.Close()`; `MaxIdleConnsPerHost` scales automatically with `-max-concurrency`; hot `Counter` atomics are cache-line padded.
+- **Sub-millisecond pacer batching & O(1) histogram bucket lookup**: `runPacedLoop` drains due sub-ms slots inline without redundant timer resets, and `internal/hist` computes `bucketIndex` in O(1) via `math/bits.Len64`.
+
+### Added
+- **`-no-trace` flag** (on `hammer` and `hammer probe`): disables per-request `httptrace` phase timings for peak client RPS (`-32.6%` allocs vs `v1.8.0` baseline).
+- **`-disable-compression` flag** (on `hammer` and `hammer probe`): disables automatic `Accept-Encoding: gzip` injection and response decompression to save client CPU & memory.
+- **Zero-dependency Property-Based Testing (PBT) guardrails** (`pbt_test.go`, `internal/hist/histogram_pbt_test.go`, `profile/profile_pbt_test.go`): 17 randomized & `testing/quick` property suites covering histogram monotonicity/accuracy/concurrency, profile loading/weights/templates/CSV correlation, worker pool conservation, request accounting, `preparedCall` equivalence, pacer schedules, JSON assertions, `compare`/SLO math, and `from-curl` roundtrips.
+
+### Fixed (uncovered by PBT self-audit)
+- **`internal/hist`**: ignore `NaN`, clamp negative/extreme/`+Inf` latencies to `[0, 1e9 ms]`, store spilled `sumNs` as `atomic.Uint64`, and clamp concurrent live snapshot `Mean` within `[Min, Max]` to prevent `NaN`/negative overflow corruption.
+- **`profile`**: fix signed integer overflow panic in `randIntRange(lo, hi)` for wide ranges using unsigned `uint64` span + `rand.Uint64N`; reject `NaN`/`±Inf` call weights and `totalWeight` overflow; defensively clone caller `headers` map in `SingleCall` so `ApplyDefaultHeaderList` never mutates caller maps.
+- **`engine`**: truncate `error_samples` messages on valid UTF-8 rune boundaries (`truncateUTF8`) instead of raw byte offsets.
+- **`from-curl` & `pacer`**: support GNU `--option=value` syntax (`--url=`, `--request=`, `--header=`, `--data-raw=`, etc.) in `hammer from-curl`; guard negative elapsed time and stage duration overflow in `pacer.go`.
+
 ## [v1.8.0] - 2026-12-06
 
 ### Added

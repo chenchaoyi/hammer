@@ -10,16 +10,18 @@ package hist
 
 import (
 	"math"
+	"math/bits"
 	"sort"
 	"sync"
 	"sync/atomic"
 )
 
 const (
-	exactLimit   = 16384
-	subBuckets   = 128 // 2^7 linear bins per power-of-2 octave (~0.78% max relative error)
-	maxOctaves   = 36  // with 1µs floor covers 1µs..~19h
-	totalBuckets = maxOctaves * subBuckets
+	exactLimit     = 16384
+	subBuckets     = 128 // 2^7 linear bins per power-of-2 octave (~0.78% max relative error)
+	maxOctaves     = 36  // with 1µs floor covers 1µs..~50 days
+	totalBuckets   = maxOctaves * subBuckets
+	maxTrackableMs = 1e9 // 1e9 ms (~11.5 days); prevents int64/uint64 ns overflow on pathological inputs
 )
 
 type bucketArray [totalBuckets]atomic.Uint64
@@ -32,7 +34,7 @@ type Tracker struct {
 
 	// Lock-free summary accumulators active once spilled == true.
 	count atomic.Int64
-	sumNs atomic.Int64
+	sumNs atomic.Uint64
 	minNs atomic.Int64
 	maxNs atomic.Int64
 
@@ -69,10 +71,16 @@ func New() *Tracker {
 	return &Tracker{}
 }
 
-// Record adds a single latency sample in milliseconds.
+// Record adds a single latency sample in milliseconds. Non-finite NaN values
+// are ignored; negative values clamp to 0 and extreme values clamp to maxTrackableMs.
 func (t *Tracker) Record(ms float64) {
+	if math.IsNaN(ms) {
+		return
+	}
 	if ms < 0 {
 		ms = 0
+	} else if math.IsInf(ms, 1) || ms > maxTrackableMs {
+		ms = maxTrackableMs
 	}
 	if t.spilled.Load() {
 		t.recordLockFree(ms)
@@ -108,13 +116,13 @@ func (t *Tracker) Record(ms float64) {
 
 func (t *Tracker) spillLocked() {
 	b := new(bucketArray)
-	var sumNs int64
+	var sumNs uint64
 	minNs := int64(math.MaxInt64)
 	var maxNs int64
 	for _, v := range t.exact {
 		b[bucketIndex(v)].Add(1)
 		ns := msToNs(v)
-		sumNs += ns
+		sumNs += uint64(ns)
 		if ns < minNs {
 			minNs = ns
 		}
@@ -139,14 +147,17 @@ func (t *Tracker) recordLockFree(ms float64) {
 	b[bucketIndex(ms)].Add(1)
 	ns := msToNs(ms)
 	t.count.Add(1)
-	t.sumNs.Add(ns)
+	t.sumNs.Add(uint64(ns))
 	atomicMin(&t.minNs, ns)
 	atomicMax(&t.maxNs, ns)
 }
 
 func msToNs(ms float64) int64 {
-	if ms <= 0 {
+	if ms <= 0 || math.IsNaN(ms) {
 		return 0
+	}
+	if math.IsInf(ms, 1) || ms > maxTrackableMs {
+		ms = maxTrackableMs
 	}
 	return int64(math.Round(ms * 1e6))
 }
@@ -249,7 +260,16 @@ func (t *Tracker) snapshotLockFree() Snapshot {
 	}
 	minV := float64(t.minNs.Load()) / 1e6
 	maxV := float64(t.maxNs.Load()) / 1e6
+	if minV > maxV {
+		minV = maxV
+	}
 	meanV := float64(t.sumNs.Load()) / float64(count) / 1e6
+	if meanV < minV {
+		meanV = minV
+	}
+	if meanV > maxV {
+		meanV = maxV
+	}
 
 	return Snapshot{
 		Count: count,
@@ -280,26 +300,25 @@ func ExactPercentile(sorted []float64, q float64) float64 {
 }
 
 // bucketIndex maps milliseconds into [0, totalBuckets-1] using microsecond-based
-// power-of-2 octaves with 128 linear sub-buckets per octave.
+// power-of-2 octaves with 128 linear sub-buckets per octave (O(1) via bits.Len64).
 func bucketIndex(ms float64) int {
-	us := int64(ms * 1000.0)
-	if us <= 0 {
+	if ms <= 0 || math.IsNaN(ms) {
 		return 0
 	}
+	if math.IsInf(ms, 1) || ms > maxTrackableMs {
+		return totalBuckets - 1
+	}
+	us := uint64(ms * 1000.0)
 	if us < subBuckets {
 		return int(us)
 	}
-	oct := 0
-	v := us
-	for v >= subBuckets*2 {
-		v >>= 1
-		oct++
-	}
-	oct++ // octave 0 is [0, subBuckets)
+	// bits.Len64(us) >= 8 because subBuckets == 128 == 1<<7.
+	shift := bits.Len64(us) - 8
+	oct := shift + 1
 	if oct >= maxOctaves {
 		return totalBuckets - 1
 	}
-	sub := int(v) - subBuckets
+	sub := int(us>>uint(shift)) - subBuckets
 	return oct*subBuckets + sub
 }
 

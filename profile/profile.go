@@ -5,10 +5,13 @@ import (
 	"bytes"
 	"encoding/binary"
 	"encoding/csv"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"io"
+	"math"
 	"math/rand/v2"
+	"net/url"
 	"os"
 	"sort"
 	"strings"
@@ -22,6 +25,16 @@ import (
 
 // seqCounter backs the {{ seq }} template helper across requests.
 var seqCounter atomic.Int64
+
+// tmplBufPool reuses scratch buffers during text/template rendering to avoid
+// per-request heap allocations.
+var tmplBufPool = sync.Pool{
+	New: func() any {
+		return bytes.NewBuffer(make([]byte, 0, 256))
+	},
+}
+
+const maxPooledTmplBufCap = 64 << 10 // 64 KiB cap so giant bodies aren't pinned in pool
 
 // HeaderKV is a single HTTP header name/value pair, allowing repeated header
 // names (e.g. multiple Cookie or X-Tag headers).
@@ -192,11 +205,36 @@ type Call struct {
 	urlTmpl         *template.Template // nil when URL has no {{ }} placeholders
 	bodyTmpl        *template.Template
 	headerTmpls     map[string]*template.Template // nil when no header value has {{ }}
+	staticURL       *url.URL                      // pre-parsed URL when urlTmpl == nil
 	usesDataPool    bool
 	count           atomic.Int64
 	errCount        atomic.Int64
 	totalTimeNs     atomic.Int64
 	latency         *hist.Tracker
+}
+
+// StaticURL returns the pre-parsed *url.URL when the call URL has no template
+// placeholders and parsed cleanly at load time, or nil otherwise.
+func (c *Call) StaticURL() *url.URL { return c.staticURL }
+
+// HasURLTemplate reports whether URL contains {{ }} template expressions.
+func (c *Call) HasURLTemplate() bool { return c.urlTmpl != nil }
+
+// HasBodyTemplate reports whether Body contains {{ }} template expressions.
+func (c *Call) HasBodyTemplate() bool { return c.bodyTmpl != nil }
+
+// HasHeaderTemplates reports whether any header value contains {{ }} template expressions.
+func (c *Call) HasHeaderTemplates() bool {
+	return len(c.headerListTmpls) > 0 || len(c.headerTmpls) > 0
+}
+
+// StaticHeaders returns the pre-sorted, immutable header list for calls without
+// header templates (or nil if header templates are present).
+func (c *Call) StaticHeaders() []HeaderKV {
+	if c.HasHeaderTemplates() {
+		return nil
+	}
+	return c.headerList
 }
 
 func (c *Call) initTracker() {
@@ -256,15 +294,25 @@ type renderData struct {
 }
 
 func execTemplate(t *template.Template, row map[string]string) (string, error) {
-	var b bytes.Buffer
+	b := tmplBufPool.Get().(*bytes.Buffer)
+	b.Reset()
 	var data any
 	if row != nil {
 		data = renderData{Row: row}
 	}
-	if err := t.Execute(&b, data); err != nil {
+	err := t.Execute(b, data)
+	var out string
+	if err == nil {
+		out = b.String()
+	}
+	if b.Cap() <= maxPooledTmplBufCap {
+		b.Reset()
+		tmplBufPool.Put(b)
+	}
+	if err != nil {
 		return "", err
 	}
-	return b.String(), nil
+	return out, nil
 }
 
 // Render returns the URL and body to use for one request, expanding any
@@ -597,13 +645,20 @@ func LoadFromReader(r io.Reader) (*Profile, error) {
 // URL/body/header templates exactly like a file-loaded profile.
 func SingleCall(method, url, body, ctype string, headers map[string]string) (*Profile, error) {
 	p := &Profile{}
+	var hdrCopy map[string]string
+	if len(headers) > 0 {
+		hdrCopy = make(map[string]string, len(headers))
+		for k, v := range headers {
+			hdrCopy[k] = v
+		}
+	}
 	c := &Call{
 		Weight:  1,
 		Method:  method,
 		URL:     url,
 		Body:    body,
 		Type:    ctype,
-		Headers: headers,
+		Headers: hdrCopy,
 	}
 	if err := p.add(c); err != nil {
 		return nil, err
@@ -643,8 +698,12 @@ func (p *Profile) add(c *Call) error {
 	c.URL = strings.TrimSpace(c.URL)
 	c.Type = normalizeType(c.Type)
 	c.latency = hist.New()
-	if c.Weight <= 0 {
-		return fmt.Errorf("call %s %s has non-positive weight", c.Method, c.URL)
+	w64 := float64(c.Weight)
+	if math.IsNaN(w64) || math.IsInf(w64, 0) || c.Weight <= 0 {
+		return fmt.Errorf("call %s %s has invalid weight %v (must be finite and > 0)", c.Method, c.URL, c.Weight)
+	}
+	if math.IsInf(float64(p.totalWeight+c.Weight), 0) {
+		return fmt.Errorf("call %s %s overflows total profile weight", c.Method, c.URL)
 	}
 	if c.Method == "" {
 		return fmt.Errorf("call %s missing HTTP method", c.URL)
@@ -665,6 +724,11 @@ func (p *Profile) add(c *Call) error {
 		return fmt.Errorf("URL template for %s %s: %w", c.Method, c.URL, err)
 	} else {
 		c.urlTmpl = t
+		if t == nil {
+			if parsed, perr := url.Parse(c.URL); perr == nil {
+				c.staticURL = parsed
+			}
+		}
 	}
 	if t, err := compileTemplate("body", c.Body); err != nil {
 		return fmt.Errorf("body template for %s %s: %w", c.Method, c.URL, err)
@@ -688,7 +752,7 @@ func (p *Profile) add(c *Call) error {
 				c.headerTmpls[kv.Key] = t
 			}
 		}
-	} else {
+	} else if len(c.Headers) > 0 {
 		for k, v := range c.Headers {
 			t, err := compileTemplate("header:"+k, v)
 			if err != nil {
@@ -701,6 +765,9 @@ func (p *Profile) add(c *Call) error {
 				c.headerTmpls[k] = t
 			}
 		}
+		// Pre-populate headerList once so RenderRequest avoids per-request slice
+		// allocation on static JSON profiles.
+		c.initHeaderListFromMap()
 	}
 	p.totalWeight += c.Weight
 	c.randomWeight = p.totalWeight
@@ -725,6 +792,9 @@ func normalizeType(s string) string {
 
 // NextCall picks a call according to its weight.
 func (p *Profile) NextCall() *Call {
+	if len(p.calls) == 1 {
+		return p.calls[0]
+	}
 	r := rand.Float32() * p.totalWeight
 	for _, c := range p.calls {
 		if r <= c.randomWeight {
@@ -759,7 +829,10 @@ var tmplFuncs = template.FuncMap{
 		if hi <= lo {
 			return 0, fmt.Errorf("randIntRange requires hi > lo, got [%d, %d)", lo, hi)
 		}
-		return lo + rand.IntN(hi-lo), nil
+		// Use unsigned subtraction so wide signed ranges (e.g. negative lo to
+		// positive hi) never overflow int and panic inside rand.IntN.
+		span := uint64(hi) - uint64(lo)
+		return int(uint64(lo) + rand.Uint64N(span)), nil
 	},
 	"randString": randString,
 	"uuid":       newUUIDv4,
@@ -798,6 +871,13 @@ func randString(n int) string {
 	if n <= 0 {
 		return ""
 	}
+	if n <= 64 {
+		var buf [64]byte
+		for i := 0; i < n; i++ {
+			buf[i] = alnum[rand.IntN(len(alnum))]
+		}
+		return string(buf[:n])
+	}
 	b := make([]byte, n)
 	for i := range b {
 		b[i] = alnum[rand.IntN(len(alnum))]
@@ -811,7 +891,17 @@ func newUUIDv4() string {
 	binary.LittleEndian.PutUint64(b[8:16], rand.Uint64())
 	b[6] = (b[6] & 0x0f) | 0x40 // version 4
 	b[8] = (b[8] & 0x3f) | 0x80 // variant 10xx
-	return fmt.Sprintf("%x-%x-%x-%x-%x", b[0:4], b[4:6], b[6:8], b[8:10], b[10:16])
+	var out [36]byte
+	hex.Encode(out[0:8], b[0:4])
+	out[8] = '-'
+	hex.Encode(out[9:13], b[4:6])
+	out[13] = '-'
+	hex.Encode(out[14:18], b[6:8])
+	out[18] = '-'
+	hex.Encode(out[19:23], b[8:10])
+	out[23] = '-'
+	hex.Encode(out[24:36], b[10:16])
+	return string(out[:])
 }
 
 // compileTemplate returns nil (no error) when text contains no template

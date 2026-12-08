@@ -91,3 +91,4 @@ EOF
 - Start small (e.g. `-rps 10 -duration 5s` or `-dry-run`) before scaling up against shared or non-local services.
 - Never load-test third-party or production endpoints without explicit user authorization.
 - Use `-max-concurrency` and bounded `-timeout` when probing fragile targets.
+- For extreme client RPS (>5k RPS) when phase breakdown isn't needed, pass `-no-trace -disable-compression` to minimize client CPU and GC allocations.

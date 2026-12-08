@@ -178,6 +178,8 @@ Protocol & Security:
   -insecure                     Skip TLS certificate verification
   -http1                        Force HTTP/1.1 (disable HTTP/2)
   -disable-keepalive            Disable HTTP keep-alive connection reuse
+  -disable-compression          Disable automatic gzip Accept-Encoding & decompression
+  -no-trace                     Disable per-request httptrace timing hooks for peak RPS
   -no-redirect                  Do not follow HTTP 3xx redirects
   -cert, -key, -cacert string   Client mTLS cert/key PEM and custom CA PEM files
 
@@ -338,44 +340,46 @@ func runDryRun(w io.Writer, prof *profile.Profile, profileLabel, output string) 
 
 func run() int {
 	var (
-		rps            int
-		profileFile    string
-		targetURL      string
-		method         string
-		bodyRaw        string
-		contentType    string
-		dataFile       string
-		expectContains string
-		expectNot      string
-		duration       time.Duration
-		warmup         time.Duration
-		rampUp         time.Duration
-		stagesRaw      string
-		drain          time.Duration
-		maxRequests    int64
-		timeout        time.Duration
-		slowThreshold  time.Duration
-		proxy          string
-		insecureTLS    bool
-		http1Only      bool
-		disableKA      bool
-		noRedirect     bool
-		certFile       string
-		keyFile        string
-		caCertFile     string
-		dryRun         bool
-		maxConcurrency int
-		debug          bool
-		quiet          bool
-		output         string
-		statsAddr      string
-		extraOKList    string
-		jsonOut        string
-		showVersion    bool
-		maxErrorRate   float64
-		maxP50         time.Duration
-		maxP95         time.Duration
-		maxP99         time.Duration
+		rps                int
+		profileFile        string
+		targetURL          string
+		method             string
+		bodyRaw            string
+		contentType        string
+		dataFile           string
+		expectContains     string
+		expectNot          string
+		duration           time.Duration
+		warmup             time.Duration
+		rampUp             time.Duration
+		stagesRaw          string
+		drain              time.Duration
+		maxRequests        int64
+		timeout            time.Duration
+		slowThreshold      time.Duration
+		proxy              string
+		insecureTLS        bool
+		http1Only          bool
+		disableKA          bool
+		disableCompression bool
+		noTrace            bool
+		noRedirect         bool
+		certFile           string
+		keyFile            string
+		caCertFile         string
+		dryRun             bool
+		maxConcurrency     int
+		debug              bool
+		quiet              bool
+		output             string
+		statsAddr          string
+		extraOKList        string
+		jsonOut            string
+		showVersion        bool
+		maxErrorRate       float64
+		maxP50             time.Duration
+		maxP95             time.Duration
+		maxP99             time.Duration
 	)
 	headers := &headerFlag{}
 	expectJSON := &kvFlag{}
@@ -405,6 +409,8 @@ func run() int {
 	flag.BoolVar(&insecureTLS, "insecure", false, "skip TLS certificate verification")
 	flag.BoolVar(&http1Only, "http1", false, "force HTTP/1.1 (disable HTTP/2)")
 	flag.BoolVar(&disableKA, "disable-keepalive", false, "disable HTTP keep-alive connection reuse")
+	flag.BoolVar(&disableCompression, "disable-compression", false, "disable automatic gzip Accept-Encoding & decompression")
+	flag.BoolVar(&noTrace, "no-trace", false, "disable per-request httptrace phase timings for peak client RPS")
 	flag.BoolVar(&noRedirect, "no-redirect", false, "do not follow HTTP 3xx redirects")
 	flag.StringVar(&certFile, "cert", "", "client TLS certificate PEM file (mTLS)")
 	flag.StringVar(&keyFile, "key", "", "client TLS private key PEM file (mTLS)")
@@ -569,19 +575,23 @@ func run() int {
 	}
 
 	tOpts := transportOptions{
-		proxyURL:         proxy,
-		insecureTLS:      insecureTLS,
-		http1Only:        http1Only,
-		disableKeepAlive: disableKA,
-		certFile:         certFile,
-		keyFile:          keyFile,
-		caCertFile:       caCertFile,
+		proxyURL:           proxy,
+		insecureTLS:        insecureTLS,
+		http1Only:          http1Only,
+		disableKeepAlive:   disableKA,
+		disableCompression: disableCompression,
+		disableTrace:       noTrace,
+		maxConcurrency:     maxConcurrency,
+		certFile:           certFile,
+		keyFile:            keyFile,
+		caCertFile:         caCertFile,
 	}
 	c, err := newCounterWithOptions(prof, timeout, slowThreshold, tOpts, debug, extraOK)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "Error: init: %v\n", err)
 		return exitSetup
 	}
+	defer c.Close()
 	if noRedirect {
 		c.disableRedirects()
 	}
@@ -637,30 +647,14 @@ func run() int {
 		}
 	}
 
-	var sem chan struct{}
-	if maxConcurrency > 0 {
-		sem = make(chan struct{}, maxConcurrency)
-	}
-	var wg sync.WaitGroup
+	wp := newWorkerPool(maxConcurrency, func(record bool) {
+		c.hammerRequest(reqCtx, record)
+	})
+	defer wp.Close()
 
 	makeLauncher := func(loopCtx context.Context, record bool) func() bool {
 		return func() bool {
-			if sem != nil {
-				select {
-				case sem <- struct{}{}:
-				case <-loopCtx.Done():
-					return false
-				}
-			}
-			wg.Add(1)
-			go func() {
-				defer wg.Done()
-				if sem != nil {
-					defer func() { <-sem }()
-				}
-				c.hammerRequest(reqCtx, record)
-			}()
-			return true
+			return wp.Submit(loopCtx, record)
 		}
 	}
 
@@ -748,7 +742,7 @@ func run() int {
 	waitAll := func() <-chan struct{} {
 		ch := make(chan struct{})
 		go func() {
-			wg.Wait()
+			wp.WaitTasks()
 			close(ch)
 		}()
 		return ch
@@ -757,7 +751,7 @@ func run() int {
 	switch {
 	case parentCtx.Err() != nil:
 		reqCancel()
-		wg.Wait()
+		wp.WaitTasks()
 	case drain > 0:
 		if !quiet {
 			log.Printf("%s", pe(fmt.Sprintf("Draining in-flight requests (up to %s)...", drain), cDim))
@@ -784,7 +778,7 @@ func run() int {
 		}
 	default:
 		reqCancel()
-		wg.Wait()
+		wp.WaitTasks()
 	}
 
 	close(monitorDone)

@@ -1,0 +1,391 @@
+package profile
+
+import (
+	"bytes"
+	"encoding/csv"
+	"encoding/json"
+	"fmt"
+	"math"
+	"math/rand/v2"
+	"strings"
+	"sync"
+	"testing"
+	"testing/quick"
+)
+
+// TestPBT_LoadArrayVsStreamEquivalence verifies that loading any randomly
+// generated profile produces identical normalized Calls whether encoded as a
+// JSON array or a concatenated JSON object stream.
+func TestPBT_LoadArrayVsStreamEquivalence(t *testing.T) {
+	rng := rand.New(rand.NewPCG(10101, 20202))
+	methods := []string{"GET", "get", " POST ", "PUT", "PATCH", "DELETE", "HEAD"}
+	types := []string{"", "REST", "rest", "WWW", "www", "application/xml", "text/plain; charset=UTF-8"}
+
+	for iter := 0; iter < 100; iter++ {
+		nCalls := 1 + rng.IntN(10)
+		rawCalls := make([]map[string]any, 0, nCalls)
+		for i := 0; i < nCalls; i++ {
+			hdrs := map[string]string{}
+			nHdr := rng.IntN(4)
+			for h := 0; h < nHdr; h++ {
+				hdrs[fmt.Sprintf("X-Key-%d", h)] = fmt.Sprintf("val-%d", rng.IntN(100))
+			}
+			c := map[string]any{
+				"Name":   fmt.Sprintf("  call-%d  ", i),
+				"Weight": float32(1+rng.IntN(100)) / 10.0,
+				"Method": methods[rng.IntN(len(methods))],
+				"URL":    fmt.Sprintf("  http://example.com/p/%d?a=%d  ", i, rng.IntN(50)),
+				"Body":   fmt.Sprintf(`{"n":%d}`, rng.IntN(1000)),
+				"Type":   types[rng.IntN(len(types))],
+			}
+			if len(hdrs) > 0 {
+				c["Headers"] = hdrs
+			}
+			if rng.IntN(2) == 0 {
+				c["ExpectStatus"] = []int{200, 201}
+			}
+			rawCalls = append(rawCalls, c)
+		}
+
+		arrBytes, err := json.Marshal(rawCalls)
+		if err != nil {
+			t.Fatalf("iter %d marshal array: %v", iter, err)
+		}
+		var streamBuf bytes.Buffer
+		for _, rc := range rawCalls {
+			b, err := json.Marshal(rc)
+			if err != nil {
+				t.Fatalf("iter %d marshal obj: %v", iter, err)
+			}
+			streamBuf.Write(b)
+			streamBuf.WriteByte('\n')
+		}
+
+		pArr, err := LoadFromReader(bytes.NewReader(arrBytes))
+		if err != nil {
+			t.Fatalf("iter %d LoadFromReader(array): %v", iter, err)
+		}
+		pStream, err := LoadFromReader(bytes.NewReader(streamBuf.Bytes()))
+		if err != nil {
+			t.Fatalf("iter %d LoadFromReader(stream): %v", iter, err)
+		}
+
+		if len(pArr.Calls()) != len(pStream.Calls()) {
+			t.Fatalf("iter %d call count mismatch: %d vs %d", iter, len(pArr.Calls()), len(pStream.Calls()))
+		}
+		if math.Abs(float64(pArr.TotalWeight()-pStream.TotalWeight())) > 1e-4 {
+			t.Fatalf("iter %d totalWeight mismatch: %v vs %v", iter, pArr.TotalWeight(), pStream.TotalWeight())
+		}
+		for i := range pArr.Calls() {
+			a, b := pArr.Calls()[i], pStream.Calls()[i]
+			if a.Name != b.Name || a.Method != b.Method || a.URL != b.URL || a.Body != b.Body || a.Type != b.Type {
+				t.Fatalf("iter %d call[%d] field mismatch: %+v vs %+v", iter, i, a, b)
+			}
+			if (a.StaticURL() == nil) != (b.StaticURL() == nil) {
+				t.Fatalf("iter %d call[%d] StaticURL nil mismatch", iter, i)
+			}
+			if len(a.StaticHeaders()) != len(b.StaticHeaders()) {
+				t.Fatalf("iter %d call[%d] StaticHeaders len mismatch", iter, i)
+			}
+			for j := range a.StaticHeaders() {
+				if a.StaticHeaders()[j] != b.StaticHeaders()[j] {
+					t.Fatalf("iter %d call[%d] header[%d] mismatch: %v vs %v", iter, i, j, a.StaticHeaders()[j], b.StaticHeaders()[j])
+				}
+			}
+		}
+	}
+}
+
+// TestPBT_NextCallWeightDistribution verifies NextCall never returns nil and
+// converges to the declared weights across random multi-call profiles.
+func TestPBT_NextCallWeightDistribution(t *testing.T) {
+	rng := rand.New(rand.NewPCG(424242, 999))
+
+	for iter := 0; iter < 30; iter++ {
+		n := 1 + rng.IntN(6)
+		p := &Profile{}
+		weights := make([]float64, n)
+		var totalW float64
+		for i := 0; i < n; i++ {
+			w := float32(1 + rng.IntN(20))
+			weights[i] = float64(w)
+			totalW += float64(w)
+			if err := p.add(&Call{
+				Name:   fmt.Sprintf("c%d", i),
+				Weight: w,
+				Method: "GET",
+				URL:    fmt.Sprintf("http://example.com/%d", i),
+			}); err != nil {
+				t.Fatalf("iter %d add: %v", iter, err)
+			}
+		}
+
+		const draws = 20000
+		counts := make(map[*Call]int, n)
+		for d := 0; d < draws; d++ {
+			c := p.NextCall()
+			if c == nil {
+				t.Fatalf("iter %d NextCall returned nil", iter)
+			}
+			counts[c]++
+		}
+		for i, c := range p.Calls() {
+			want := weights[i] / totalW
+			got := float64(counts[c]) / float64(draws)
+			if math.Abs(got-want) > 0.025 {
+				t.Fatalf("iter %d call %d: observed freq %.4f, want %.4f (diff > 2.5%%)", iter, i, got, want)
+			}
+		}
+	}
+
+	// Adversarial weights: NaN, +Inf, -Inf, 0, negative must all be rejected by add().
+	for _, badW := range []float32{0, -1, float32(math.NaN()), float32(math.Inf(1)), float32(math.Inf(-1))} {
+		p := &Profile{}
+		err := p.add(&Call{Weight: badW, Method: "GET", URL: "http://example.com"})
+		if err == nil {
+			t.Errorf("expected non-finite/non-positive weight %v to be rejected, got nil error", badW)
+		}
+	}
+}
+
+// TestPBT_UUIDv4FormatAndUniqueness verifies newUUIDv4 obeys RFC 4122 v4 on
+// thousands of generated samples.
+func TestPBT_UUIDv4FormatAndUniqueness(t *testing.T) {
+	seen := make(map[string]struct{}, 2000)
+	for i := 0; i < 2000; i++ {
+		u := newUUIDv4()
+		if len(u) != 36 {
+			t.Fatalf("uuid %q has len %d, want 36", u, len(u))
+		}
+		for idx, ch := range u {
+			switch idx {
+			case 8, 13, 18, 23:
+				if ch != '-' {
+					t.Fatalf("uuid %q missing hyphen at %d", u, idx)
+				}
+			case 14:
+				if ch != '4' {
+					t.Fatalf("uuid %q version char=%q, want '4'", u, ch)
+				}
+			case 19:
+				if ch != '8' && ch != '9' && ch != 'a' && ch != 'b' {
+					t.Fatalf("uuid %q variant char=%q, want 8/9/a/b", u, ch)
+				}
+			default:
+				if !((ch >= '0' && ch <= '9') || (ch >= 'a' && ch <= 'f')) {
+					t.Fatalf("uuid %q invalid lowercase hex char %q at %d", u, ch, idx)
+				}
+			}
+		}
+		if _, dup := seen[u]; dup {
+			t.Fatalf("duplicate uuid %q generated in 2000 draws", u)
+		}
+		seen[u] = struct{}{}
+	}
+}
+
+// TestPBT_TemplateHelpers uses testing/quick to verify template helper bounds,
+// error handling, and overflow safety.
+func TestPBT_TemplateHelpers(t *testing.T) {
+	// 1. randString bounds and alphabet.
+	if err := quick.Check(func(n int8) bool {
+		k := int(n)
+		s := randString(k)
+		if k <= 0 {
+			return s == ""
+		}
+		if len(s) != k {
+			return false
+		}
+		for i := 0; i < len(s); i++ {
+			if !strings.ContainsRune(alnum, rune(s[i])) {
+				return false
+			}
+		}
+		return true
+	}, &quick.Config{MaxCount: 500}); err != nil {
+		t.Fatalf("randString property failed: %v", err)
+	}
+
+	// 2. randInt bounds & rejection of n <= 0.
+	randIntFn := tmplFuncs["randInt"].(func(int) (int, error))
+	if err := quick.Check(func(n int16) bool {
+		v, err := randIntFn(int(n))
+		if n <= 0 {
+			return err != nil
+		}
+		return err == nil && v >= 0 && v < int(n)
+	}, &quick.Config{MaxCount: 500}); err != nil {
+		t.Fatalf("randInt property failed: %v", err)
+	}
+
+	// 3. randIntRange bounds & overflow safety (including extreme int ranges!).
+	randIntRangeFn := tmplFuncs["randIntRange"].(func(int, int) (int, error))
+	if err := quick.Check(func(lo, hi int) bool {
+		v, err := randIntRangeFn(lo, hi)
+		if hi <= lo {
+			return err != nil
+		}
+		return err == nil && v >= lo && v < hi
+	}, &quick.Config{MaxCount: 1000}); err != nil {
+		t.Fatalf("randIntRange property failed: %v", err)
+	}
+	// Explicit signed-overflow probe: hi - lo overflows int64!
+	if v, err := randIntRangeFn(math.MinInt/2-10, math.MaxInt/2+10); err != nil {
+		t.Fatalf("randIntRange wide signed range errored: %v", err)
+	} else if v < math.MinInt/2-10 || v >= math.MaxInt/2+10 {
+		t.Fatalf("randIntRange wide signed range out of bounds: %d", v)
+	}
+
+	// 4. rewriteDataCalls never panics and preserves literal non-template text.
+	if err := quick.Check(func(prefix, suffix string) bool {
+		if strings.Contains(prefix, "{{") || strings.Contains(suffix, "{{") {
+			return true
+		}
+		in := prefix + `{{ data "col" }}` + suffix
+		out := rewriteDataCalls(in)
+		return strings.HasPrefix(out, prefix) && strings.HasSuffix(out, suffix) && strings.Contains(out, `.Data "col"`)
+	}, &quick.Config{MaxCount: 300}); err != nil {
+		t.Fatalf("rewriteDataCalls property failed: %v", err)
+	}
+}
+
+// TestPBT_HeaderPrecedenceAndMultiValue verifies per-call header precedence
+// (case-insensitive) over CLI default headers and multi-value preservation.
+func TestPBT_HeaderPrecedenceAndMultiValue(t *testing.T) {
+	rng := rand.New(rand.NewPCG(7777, 8888))
+	keyPool := []string{"X-Alpha", "x-alpha", "X-Beta", "X-Gamma", "Host", "Content-Type", "X-Tag"}
+
+	for iter := 0; iter < 150; iter++ {
+		callHdrs := map[string]string{}
+		nCall := rng.IntN(4)
+		for i := 0; i < nCall; i++ {
+			k := keyPool[rng.IntN(len(keyPool))]
+			callHdrs[k] = fmt.Sprintf("call-%d", i)
+		}
+		var defaults []HeaderKV
+		nDef := 1 + rng.IntN(6)
+		for i := 0; i < nDef; i++ {
+			k := keyPool[rng.IntN(len(keyPool))]
+			defaults = append(defaults, HeaderKV{Key: k, Value: fmt.Sprintf("def-%d", i)})
+		}
+
+		p, err := SingleCall("POST", "http://example.com/test", `{}`, "REST", callHdrs)
+		if err != nil {
+			t.Fatalf("iter %d SingleCall: %v", iter, err)
+		}
+		if err := p.ApplyDefaultHeaderList(defaults); err != nil {
+			t.Fatalf("iter %d ApplyDefaultHeaderList: %v", iter, err)
+		}
+		c := p.Calls()[0]
+		_, _, gotList, err := c.RenderRequest(nil)
+		if err != nil {
+			t.Fatalf("iter %d RenderRequest: %v", iter, err)
+		}
+
+		// StaticHeaders must equal RenderRequest headers when there are no templates.
+		staticList := c.StaticHeaders()
+		if len(staticList) != len(gotList) {
+			t.Fatalf("iter %d StaticHeaders len=%d != RenderRequest len=%d", iter, len(staticList), len(gotList))
+		}
+		for i := range staticList {
+			if staticList[i] != gotList[i] {
+				t.Fatalf("iter %d header[%d] mismatch: %v vs %v", iter, i, staticList[i], gotList[i])
+			}
+		}
+
+		// Check case-insensitive precedence: any key present in callHdrs must NEVER
+		// have a "def-" value added by ApplyDefaultHeaderList.
+		callLower := map[string]bool{}
+		for k := range callHdrs {
+			callLower[strings.ToLower(k)] = true
+		}
+		for _, kv := range gotList {
+			if callLower[strings.ToLower(kv.Key)] && strings.HasPrefix(kv.Value, "def-") {
+				t.Fatalf("iter %d default header %v overrode per-call header", iter, kv)
+			}
+		}
+		// Any default key NOT present in callHdrs must appear with ALL its values in order.
+		wantDefCount := 0
+		for _, kv := range defaults {
+			if !callLower[strings.ToLower(kv.Key)] {
+				wantDefCount++
+			}
+		}
+		gotDefCount := 0
+		for _, kv := range gotList {
+			if strings.HasPrefix(kv.Value, "def-") {
+				gotDefCount++
+			}
+		}
+		if gotDefCount != wantDefCount {
+			t.Fatalf("iter %d default header count=%d, want %d (got=%v)", iter, gotDefCount, wantDefCount, gotList)
+		}
+	}
+}
+
+// TestPBT_DataPoolRowCorrelation verifies that URL, Body, and Header rendering
+// for one request always see the exact same CSV row, even under concurrent load.
+func TestPBT_DataPoolRowCorrelation(t *testing.T) {
+	rng := rand.New(rand.NewPCG(5555, 6666))
+	nRows := 5 + rng.IntN(25)
+
+	var buf bytes.Buffer
+	cw := csv.NewWriter(&buf)
+	_ = cw.Write([]string{"id", "token", "tag"})
+	for i := 0; i < nRows; i++ {
+		_ = cw.Write([]string{
+			fmt.Sprintf("u%03d", i),
+			fmt.Sprintf("tok-%03d", i),
+			fmt.Sprintf("tag,quoted-%03d", i),
+		})
+	}
+	cw.Flush()
+
+	dp, err := LoadDataCSVFromReader(bytes.NewReader(buf.Bytes()))
+	if err != nil {
+		t.Fatalf("LoadDataCSVFromReader: %v", err)
+	}
+	if dp.Len() != nRows {
+		t.Fatalf("dp.Len()=%d, want %d", dp.Len(), nRows)
+	}
+
+	p, err := SingleCall("POST",
+		`http://example.com/users/{{ data "id" }}`,
+		`{"id":"{{ data "id" }}","tag":"{{ data "tag" }}"}`,
+		"REST",
+		map[string]string{"X-Token": `{{ data "token" }}`},
+	)
+	if err != nil {
+		t.Fatalf("SingleCall: %v", err)
+	}
+	p.SetDataPool(dp)
+	c := p.Calls()[0]
+
+	var wg sync.WaitGroup
+	for g := 0; g < 8; g++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for i := 0; i < 100; i++ {
+				row := p.NextDataRow()
+				u, body, hdrs, err := c.RenderRequest(row)
+				if err != nil {
+					t.Errorf("RenderRequest: %v", err)
+					return
+				}
+				id := row["id"]
+				if !strings.HasSuffix(u, "/"+id) {
+					t.Errorf("URL %q does not match row id %q", u, id)
+				}
+				if !strings.Contains(body, `"id":"`+id+`"`) || !strings.Contains(body, row["tag"]) {
+					t.Errorf("Body %q does not match row %v", body, row)
+				}
+				if len(hdrs) != 1 || hdrs[0].Value != row["token"] {
+					t.Errorf("Header %v does not match row token %q", hdrs, row["token"])
+				}
+			}
+		}()
+	}
+	wg.Wait()
+}

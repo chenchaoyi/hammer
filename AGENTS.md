@@ -9,8 +9,9 @@ Shared engineering instructions for any coding agent or human contributor workin
 ## Architecture & Layout
 
 - `hammer.go` — CLI entrypoint, subcommand dispatch (`probe`, `compare`, `from-curl`, `selftest`, `update`, `completion`, `version`, `help`), grouped help, flag parsing, `-dry-run`, warmup/requests/drain load orchestration.
-- `engine.go` — `Counter`, HTTP/mTLS/HTTP1.1/keep-alive transport, per-request execution, `httptrace` timing breakdown, byte throughput, substring & JSON field assertions (`-expect-json`), error classification & `error_samples`, live `tick()` monitor.
-- `pacer.go` — high-precision deadline pacer + `-ramp-up` and `-stages` rate schedules.
+- `engine.go` — `Counter`, HTTP/mTLS/HTTP1.1/keep-alive transport (`-disable-compression`, `-no-trace`), pre-parsed static `preparedCall`, pooled `reqTrace` `httptrace` breakdown, pooled body-assertion buffers (`-expect-json`), error classification & UTF-8 safe `error_samples`, live `tick()` monitor.
+- `worker.go` — reusable bounded/elastic `workerPool` (0-alloc dispatch, graceful `WaitTasks()` + `Close()`).
+- `pacer.go` — high-precision deadline pacer (with sub-ms batch drain) + `-ramp-up` and `-stages` rate schedules.
 - `report.go` — `JSONReport`, text/JSON summary rendering, TTY ASCII latency histogram, per-call breakdown, live `/stats` (text + JSON) & Prometheus `/metrics` handlers.
 - `slo.go` — SLO threshold evaluation and `hammer compare` (global + per-call diff, text / JSON / Markdown).
 - `probe.go` — `hammer probe` linear & `-adaptive` (exponential + binary search) capacity discovery.

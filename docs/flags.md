@@ -38,6 +38,8 @@ Choose **one** of `-url` or `-profile`:
 | `-insecure` | `false` | Skip TLS server certificate verification. |
 | `-http1` | `false` | Force HTTP/1.1 by disabling HTTP/2 negotiation (useful for H1 vs H2 benchmarks). |
 | `-disable-keepalive` | `false` | Disable HTTP keep-alive connection reuse (tests connection/TLS setup overhead). |
+| `-disable-compression` | `false` | Disable automatic `Accept-Encoding: gzip` injection and response decompression (saves client CPU & memory at high RPS). |
+| `-no-trace` | `false` | Disable per-request `httptrace` phase timings (`timing_ms`) for maximum client throughput and minimum allocations. |
 | `-no-redirect` | `false` | Do not follow HTTP 3xx `Location` redirects; record 3xx responses directly. |
 | `-cert` | `""` | Client TLS certificate PEM path for mTLS (requires `-key`). |
 | `-key` | `""` | Client TLS private key PEM path for mTLS (requires `-cert`). |
@@ -77,5 +79,5 @@ Any configured `-max-*` flag turns the run into a pass/fail gate (exit `1` on br
 
 - **Default `User-Agent`**: Requests send `User-Agent: hammer/<version>` unless overridden via `-header` or profile `Headers`.
 - **Error categories**: `timeout`, `canceled` (in-flight at shutdown; excluded from `errors`), `conn`, `dns`, `tls`, `assertion` (body assertion mismatch), `other`. Up to 5 deduplicated representative messages appear in `error_samples`.
-- **Memory & latency accuracy**: Latency tracking keeps exact samples up to 16,384 responses and automatically spills into a ~24 KB logarithmic histogram (<1% max relative error) for long soak tests.
+- **Memory & latency accuracy**: Latency tracking keeps exact samples up to 16,384 responses and automatically spills into a lock-free ~36 KB logarithmic histogram (<1% max relative error) for long soak tests. A reusable worker pool, pre-parsed static requests, and pooled trace/assertion buffers keep client overhead minimal.
 - **Terminal color & histogram**: ANSI colors and the ASCII latency distribution chart appear only on interactive TTYs (`NO_COLOR` and `TERM=dumb` disable them).

@@ -212,9 +212,27 @@ func parseCurlTokens(tokens []string) (*parsedCurl, error) {
 
 	for i := 0; i < len(tokens); i++ {
 		tok := tokens[i]
+		// Support GNU-style "--option=value" form cleanly by splitting into
+		// option + inline value before dispatching.
+		inlineVal := ""
+		hasInline := false
+		if strings.HasPrefix(tok, "--") {
+			if opt, val, ok := strings.Cut(tok, "="); ok {
+				tok = opt
+				inlineVal = val
+				hasInline = true
+			}
+		}
+		getVal := func(opt string) (string, error) {
+			if hasInline {
+				return inlineVal, nil
+			}
+			return nextVal(&i, opt)
+		}
+
 		switch {
 		case tok == "-X" || tok == "--request":
-			v, err := nextVal(&i, tok)
+			v, err := getVal(tok)
 			if err != nil {
 				return nil, err
 			}
@@ -222,7 +240,7 @@ func parseCurlTokens(tokens []string) (*parsedCurl, error) {
 		case strings.HasPrefix(tok, "-X") && len(tok) > 2:
 			method = strings.ToUpper(strings.TrimSpace(tok[2:]))
 		case tok == "-H" || tok == "--header":
-			v, err := nextVal(&i, tok)
+			v, err := getVal(tok)
 			if err != nil {
 				return nil, err
 			}
@@ -233,38 +251,38 @@ func parseCurlTokens(tokens []string) (*parsedCurl, error) {
 				}
 			}
 		case tok == "-d" || tok == "--data" || tok == "--data-raw" || tok == "--data-binary" || tok == "--data-ascii" || tok == "--data-urlencode":
-			v, err := nextVal(&i, tok)
+			v, err := getVal(tok)
 			if err != nil {
 				return nil, err
 			}
 			bodyParts = append(bodyParts, v)
 			hasBodyOpt = true
 		case tok == "--url":
-			v, err := nextVal(&i, tok)
+			v, err := getVal(tok)
 			if err != nil {
 				return nil, err
 			}
 			targetURL = v
 		case tok == "-u" || tok == "--user":
-			v, err := nextVal(&i, tok)
+			v, err := getVal(tok)
 			if err != nil {
 				return nil, err
 			}
 			headers["Authorization"] = "Basic " + base64.StdEncoding.EncodeToString([]byte(v))
 		case tok == "-A" || tok == "--user-agent":
-			v, err := nextVal(&i, tok)
+			v, err := getVal(tok)
 			if err != nil {
 				return nil, err
 			}
 			headers["User-Agent"] = v
 		case tok == "-b" || tok == "--cookie":
-			v, err := nextVal(&i, tok)
+			v, err := getVal(tok)
 			if err != nil {
 				return nil, err
 			}
 			headers["Cookie"] = v
 		case tok == "-e" || tok == "--referer":
-			v, err := nextVal(&i, tok)
+			v, err := getVal(tok)
 			if err != nil {
 				return nil, err
 			}
@@ -279,8 +297,8 @@ func parseCurlTokens(tokens []string) (*parsedCurl, error) {
 			tok == "-L" || tok == "--location" || tok == "-i" || tok == "--include" || tok == "-v" || tok == "--verbose":
 			// Common harmless curl flags; ignore cleanly.
 		case strings.HasPrefix(tok, "-"):
-			// Unknown curl option: skip flag (and skip following arg if it doesn't look like a URL or flag and takes a value for known curl flags).
-			if tok == "-o" || tok == "--output" || tok == "-m" || tok == "--max-time" || tok == "--connect-timeout" || tok == "-x" || tok == "--proxy" {
+			// Unknown curl option: skip flag (and skip following arg if it takes a value for known curl flags).
+			if !hasInline && (tok == "-o" || tok == "--output" || tok == "-m" || tok == "--max-time" || tok == "--connect-timeout" || tok == "-x" || tok == "--proxy") {
 				_, _ = nextVal(&i, tok)
 			}
 		default:

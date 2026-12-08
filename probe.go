@@ -9,7 +9,6 @@ import (
 	"log"
 	"os"
 	"os/signal"
-	"sync"
 	"syscall"
 	"time"
 
@@ -46,41 +45,43 @@ type ProbeReport struct {
 
 func runProbe(args []string) int {
 	var (
-		profileFile    string
-		targetURL      string
-		method         string
-		bodyRaw        string
-		contentType    string
-		dataFile       string
-		expectContains string
-		expectNot      string
-		startRPS       int
-		stepRPS        int
-		maxRPS         int
-		precision      int
-		adaptive       bool
-		stepDuration   time.Duration
-		warmup         time.Duration
-		drain          time.Duration
-		timeout        time.Duration
-		slowThreshold  time.Duration
-		proxy          string
-		insecureTLS    bool
-		http1Only      bool
-		disableKA      bool
-		noRedirect     bool
-		certFile       string
-		keyFile        string
-		caCertFile     string
-		maxConcurrency int
-		extraOKList    string
-		output         string
-		asJSON         bool
-		quiet          bool
-		maxErrorRate   float64
-		maxP50         time.Duration
-		maxP95         time.Duration
-		maxP99         time.Duration
+		profileFile        string
+		targetURL          string
+		method             string
+		bodyRaw            string
+		contentType        string
+		dataFile           string
+		expectContains     string
+		expectNot          string
+		startRPS           int
+		stepRPS            int
+		maxRPS             int
+		precision          int
+		adaptive           bool
+		stepDuration       time.Duration
+		warmup             time.Duration
+		drain              time.Duration
+		timeout            time.Duration
+		slowThreshold      time.Duration
+		proxy              string
+		insecureTLS        bool
+		http1Only          bool
+		disableKA          bool
+		disableCompression bool
+		noTrace            bool
+		noRedirect         bool
+		certFile           string
+		keyFile            string
+		caCertFile         string
+		maxConcurrency     int
+		extraOKList        string
+		output             string
+		asJSON             bool
+		quiet              bool
+		maxErrorRate       float64
+		maxP50             time.Duration
+		maxP95             time.Duration
+		maxP99             time.Duration
 	)
 	headers := &headerFlag{}
 	expectJSON := &kvFlag{}
@@ -110,6 +111,8 @@ func runProbe(args []string) int {
 	fs.BoolVar(&insecureTLS, "insecure", false, "skip TLS certificate verification")
 	fs.BoolVar(&http1Only, "http1", false, "force HTTP/1.1 (disable HTTP/2)")
 	fs.BoolVar(&disableKA, "disable-keepalive", false, "disable HTTP keep-alive connection reuse")
+	fs.BoolVar(&disableCompression, "disable-compression", false, "disable automatic gzip Accept-Encoding & decompression")
+	fs.BoolVar(&noTrace, "no-trace", false, "disable per-request httptrace phase timings for peak client RPS")
 	fs.BoolVar(&noRedirect, "no-redirect", false, "do not follow HTTP 3xx redirects")
 	fs.StringVar(&certFile, "cert", "", "client TLS certificate PEM file (mTLS)")
 	fs.StringVar(&keyFile, "key", "", "client TLS private key PEM file (mTLS)")
@@ -254,18 +257,26 @@ Options:
 		return exitSetup
 	}
 	tOpts := transportOptions{
-		proxyURL:         proxy,
-		insecureTLS:      insecureTLS,
-		http1Only:        http1Only,
-		disableKeepAlive: disableKA,
-		certFile:         certFile,
-		keyFile:          keyFile,
-		caCertFile:       caCertFile,
+		proxyURL:           proxy,
+		insecureTLS:        insecureTLS,
+		http1Only:          http1Only,
+		disableKeepAlive:   disableKA,
+		disableCompression: disableCompression,
+		disableTrace:       noTrace,
+		maxConcurrency:     maxConcurrency,
+		certFile:           certFile,
+		keyFile:            keyFile,
+		caCertFile:         caCertFile,
 	}
-	if _, err := newCounterWithOptions(initialProf, timeout, slowThreshold, tOpts, false, extraOK); err != nil {
+	// Build one shared http.Transport across warmup & all probe steps so idle
+	// keep-alive connections are reused across steps and cleaned up once on exit.
+	sharedTr, err := buildTransport(tOpts)
+	if err != nil {
 		fmt.Fprintf(os.Stderr, "Error: init: %v\n", err)
 		return exitSetup
 	}
+	defer sharedTr.CloseIdleConnections()
+	tOpts.sharedTransport = sharedTr
 
 	parentCtx, signalCancel := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer signalCancel()
@@ -429,39 +440,23 @@ func runProbeStep(parentCtx context.Context, c *Counter, rps int, dur, drain tim
 	reqCtx, reqCancel := context.WithCancel(parentCtx)
 	defer reqCancel()
 
-	var sem chan struct{}
-	if maxConc > 0 {
-		sem = make(chan struct{}, maxConc)
-	}
-	var wg sync.WaitGroup
-	start := time.Now()
+	wp := newWorkerPool(maxConc, func(rec bool) {
+		c.hammerRequest(reqCtx, rec)
+	})
+	defer wp.Close()
 
+	start := time.Now()
 	runPacedLoop(dispatchCtx, rateSchedule{targetRPS: rps}, 0, func() bool {
-		if sem != nil {
-			select {
-			case sem <- struct{}{}:
-			case <-dispatchCtx.Done():
-				return false
-			}
-		}
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
-			if sem != nil {
-				defer func() { <-sem }()
-			}
-			c.hammerRequest(reqCtx, record)
-		}()
-		return true
+		return wp.Submit(dispatchCtx, record)
 	})
 
 	if parentCtx.Err() != nil || drain <= 0 {
 		reqCancel()
-		wg.Wait()
+		wp.WaitTasks()
 	} else {
 		done := make(chan struct{})
 		go func() {
-			wg.Wait()
+			wp.WaitTasks()
 			close(done)
 		}()
 		t := time.NewTimer(drain)

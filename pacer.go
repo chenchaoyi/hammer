@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"fmt"
+	"math"
 	"strconv"
 	"strings"
 	"time"
@@ -43,6 +44,13 @@ func parseStages(raw string) ([]Stage, error) {
 		if err != nil || dur <= 0 {
 			return nil, fmt.Errorf("stage %q has invalid duration %q", p, durStr)
 		}
+		var total time.Duration
+		for _, st := range stages {
+			total += st.Duration
+		}
+		if dur > time.Duration(math.MaxInt64)-total {
+			return nil, fmt.Errorf("stage %q overflows total schedule duration", p)
+		}
 		stages = append(stages, Stage{RPS: rps, Duration: dur})
 	}
 	if len(stages) == 0 {
@@ -70,6 +78,9 @@ func (s rateSchedule) totalStageDuration() time.Duration {
 // rpsAt returns the desired RPS at elapsed duration t, and done=true when a
 // staged schedule has finished all stages.
 func (s rateSchedule) rpsAt(elapsed time.Duration) (rps int, done bool) {
+	if elapsed < 0 {
+		elapsed = 0
+	}
 	if len(s.stages) > 0 {
 		var acc time.Duration
 		for _, st := range s.stages {
@@ -101,7 +112,10 @@ func (s rateSchedule) rpsAt(elapsed time.Duration) (rps int, done bool) {
 //
 // It returns (dispatchedCount, stoppedByRequests).
 func runPacedLoop(ctx context.Context, sched rateSchedule, maxRequests int64, launch func() bool) (int64, bool) {
-	const maxCatchup = 100 * time.Millisecond
+	const (
+		maxCatchup     = 100 * time.Millisecond
+		maxBatchInline = 16 // refresh clock & schedule at least every 16 due dispatches
+	)
 
 	start := time.Now()
 	next := start
@@ -120,7 +134,7 @@ func runPacedLoop(ctx context.Context, sched rateSchedule, maxRequests int64, la
 		}
 		now := time.Now()
 		rps, done := sched.rpsAt(now.Sub(start))
-		if done {
+		if done || rps <= 0 {
 			return dispatched, false
 		}
 		interval := time.Second / time.Duration(rps)
@@ -133,12 +147,6 @@ func runPacedLoop(ctx context.Context, sched rateSchedule, maxRequests int64, la
 			if timer == nil {
 				timer = time.NewTimer(wait)
 			} else {
-				if !timer.Stop() {
-					select {
-					case <-timer.C:
-					default:
-					}
-				}
 				timer.Reset(wait)
 			}
 			select {
@@ -148,7 +156,7 @@ func runPacedLoop(ctx context.Context, sched rateSchedule, maxRequests int64, la
 			}
 			now = time.Now()
 			rps, done = sched.rpsAt(now.Sub(start))
-			if done {
+			if done || rps <= 0 {
 				return dispatched, false
 			}
 			interval = time.Second / time.Duration(rps)
@@ -160,13 +168,23 @@ func runPacedLoop(ctx context.Context, sched rateSchedule, maxRequests int64, la
 			next = now
 		}
 
-		if !launch() {
-			return dispatched, false
+		// Drain all currently due slots (up to maxBatchInline) without extra
+		// time.Now() or timer syscalls on high-RPS sub-millisecond schedules.
+		for batch := 0; batch < maxBatchInline; batch++ {
+			if ctx.Err() != nil {
+				return dispatched, false
+			}
+			if !launch() {
+				return dispatched, false
+			}
+			dispatched++
+			if maxRequests > 0 && dispatched >= maxRequests {
+				return dispatched, true
+			}
+			next = next.Add(interval)
+			if next.After(now) {
+				break
+			}
 		}
-		dispatched++
-		if maxRequests > 0 && dispatched >= maxRequests {
-			return dispatched, true
-		}
-		next = next.Add(interval)
 	}
 }
