@@ -67,7 +67,11 @@ func LoadDataCSVFromReader(r io.Reader) (*DataPool, error) {
 		return nil, fmt.Errorf("read CSV header: %w", err)
 	}
 	for i := range headers {
-		headers[i] = strings.TrimSpace(headers[i])
+		h := headers[i]
+		if i == 0 {
+			h = strings.TrimPrefix(h, "\ufeff")
+		}
+		headers[i] = strings.TrimSpace(h)
 	}
 	var rows []map[string]string
 	for {
@@ -584,6 +588,7 @@ func LoadFromReader(r io.Reader) (*Profile, error) {
 	if err != nil {
 		return nil, err
 	}
+	data = bytes.TrimPrefix(data, []byte{0xef, 0xbb, 0xbf})
 	if len(bytes.TrimSpace(data)) == 0 {
 		return nil, fmt.Errorf("no calls found")
 	}

@@ -122,7 +122,7 @@ Exposed Prometheus metrics:
 - `hammer_requests_sent_total`, `hammer_requests_received_total`, `hammer_requests_errors_total`, `hammer_requests_canceled_total`
 - `hammer_bytes_received_total`, `hammer_bytes_sent_total`
 - `hammer_status_code_total{code="..."}`
-- `hammer_latency_ms{quantile="0.5|0.9|0.95|0.99"}` and `hammer_latency_ms_count`
+- `hammer_latency_ms{quantile="0.5|0.9|0.95|0.99"}`, `hammer_latency_ms_sum`, and `hammer_latency_ms_count`
 
 ## Local Benchmark & Chaos Server (`cmd/testserver`)
 

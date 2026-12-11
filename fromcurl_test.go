@@ -193,4 +193,34 @@ func TestFromCurl_DollarSingleQuote_GetQuery_AndProxy(t *testing.T) {
 			t.Errorf("cmd missing -proxy: %s", cmd)
 		}
 	})
+
+	t.Run("--json sets POST, body, Content-Type, Accept without clobbering explicit headers", func(t *testing.T) {
+		toks, err := splitShellWords(`curl --json '{"id":42}' https://api.example.com/items`)
+		if err != nil {
+			t.Fatal(err)
+		}
+		parsed, err := parseCurlTokens(toks)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if parsed.Call.Method != "POST" || parsed.Call.URL != "https://api.example.com/items" || parsed.Call.Body != `{"id":42}` {
+			t.Fatalf("unexpected parsed --json call: %+v", parsed.Call)
+		}
+		if parsed.Call.Headers["Content-Type"] != "application/json" || parsed.Call.Headers["Accept"] != "application/json" {
+			t.Fatalf("unexpected --json default headers: %+v", parsed.Call.Headers)
+		}
+
+		// Explicit -H Accept and inline --json= form should preserve explicit header.
+		toks2, err := splitShellWords(`curl -H 'Accept: text/plain' --json='{"ok":true}' https://api.example.com/items`)
+		if err != nil {
+			t.Fatal(err)
+		}
+		parsed2, err := parseCurlTokens(toks2)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if parsed2.Call.Headers["Accept"] != "text/plain" || parsed2.Call.Headers["Content-Type"] != "application/json" {
+			t.Fatalf("explicit Accept was overwritten: %+v", parsed2.Call.Headers)
+		}
+	})
 }

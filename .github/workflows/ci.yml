@@ -86,6 +86,9 @@ jobs:
       - name: shellcheck install.sh
         run: shellcheck install.sh
 
+      - name: verify bash completion syntax
+        run: go run . completion bash | bash -n
+
       - name: short fuzz regression smoke
         run: |
           go test -run='^$' -fuzz='^FuzzFromCurl$' -fuzztime=3s .

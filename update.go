@@ -13,6 +13,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/url"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -148,7 +149,7 @@ func runUpdate(args []string) int {
 
 	latest := release.TagName
 	current := version
-	available := opt.target != "" || isNewer(current, latest)
+	available := (opt.target != "" && current != latest) || isNewer(current, latest)
 
 	if opt.check && wantJSON {
 		out := struct {
@@ -276,8 +277,8 @@ func fetchLatestRelease(ctx context.Context, client *http.Client, repo string) (
 }
 
 func fetchReleaseByTag(ctx context.Context, client *http.Client, repo, tag string) (*ghRelease, error) {
-	url := fmt.Sprintf("%s/repos/%s/releases/tags/%s", apiBaseURL, repo, tag)
-	return getRelease(ctx, client, url)
+	endpoint := fmt.Sprintf("%s/repos/%s/releases/tags/%s", apiBaseURL, repo, url.PathEscape(tag))
+	return getRelease(ctx, client, endpoint)
 }
 
 func getRelease(ctx context.Context, client *http.Client, url string) (*ghRelease, error) {

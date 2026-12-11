@@ -5,19 +5,22 @@ All notable changes to `hammer` are documented in this file.
 ## [Unreleased]
 
 ### Performance
-- **Reflection-free fast template compiler (`profile/fast_template.go`)**: compiles common built-in helpers (`uuid`, `seq`, `now`, `nowNano`, `randInt`, `randIntRange`, `randString`, `pickOne`, `env`, `pickFile`, `nextFile`, `data`) into a direct bytecode slice writing straight into the pooled scratch buffer while seamlessly falling back to `text/template` for pipelines, trim markers, and conditionals (`BenchmarkProfile_RenderTemplates`: `~7.2µs -> 0.74µs`, `1120 B -> 207 B`, `30 -> 4 allocs/op`).
-- **Pre-compiled response body assertions (`engine.go`)**: pre-computes `[]byte` needles for `-expect-body-contains`/`-expect-body-not-contains` and pre-sorted/pre-split JSON paths for `-expect-json` once per call instead of per request.
+- **Reflection-free fast template compiler (`profile/fast_template.go`)**: compiles common built-in helpers (`uuid`, `seq`, `now`, `nowNano`, `randInt`, `randIntRange`, `randString`, `pickOne`, `env`, `pickFile`, `nextFile`, `data`) into a direct bytecode slice writing straight into the pooled scratch buffer while seamlessly falling back to `text/template` for pipelines, trim markers, and conditionals (`BenchmarkProfile_RenderTemplates`: `~7.2µs -> 0.17µs`, `1120 B -> 208 B`, `30 -> 4 allocs/op`).
+- **Pre-compiled response body assertions & zero-map dynamic headers (`engine.go`)**: pre-computes `[]byte` needles for `-expect-body-contains`/`-expect-body-not-contains` and pre-sorted/pre-split JSON paths for `-expect-json` once per call instead of per request; eliminates per-request `cleared` map allocation in `applyRequestHeaders` for <= 8 headers.
 
 ### Added
 - **Root `-json` shorthand flag**: `hammer -url ... -json` (and `-dry-run -json`) now works consistently alongside `probe`, `compare`, `selftest`, and `update -check`.
 - **Subcommand help dispatch**: `hammer help <subcommand>` displays help for `probe`, `compare`, `from-curl`, `selftest`, `update`, `completion`, and `version` (and exits `2` on unknown topics).
-- **Enhanced `hammer from-curl`**: supports bash/DevTools ANSI-C quoting (`$'...'`), curl `-G`/`--get` query-string appending for `-d`/`--data`, and `-x`/`--proxy` forwarding in `-format cmd`.
-- **Complete shell completions**: brings `fish`, `zsh`, and `bash` completions to 100% parity across all main and subcommand flags, guarded by `TestContract_CompletionsCoverMainFlags`.
+- **Enhanced `hammer from-curl`**: supports bash/DevTools ANSI-C quoting (`$'...'`), modern `curl --json`, `-G`/`--get` query-string appending for `-d`/`--data`, and `-x`/`--proxy` forwarding in `-format cmd`.
+- **Prometheus summary `_sum`**: `/metrics` now emits `hammer_latency_ms_sum` alongside `hammer_latency_ms_count` for full Prometheus summary spec compliance.
+- **Complete shell completions**: brings `fish`, `zsh`, and `bash` completions to 100% parity across all main and subcommand flags, guarded by `TestContract_CompletionsCoverMainFlags` and CI `bash -n` syntax validation.
 
 ### Fixed
-- **TTY alignment**: fixes column misalignment in TTY ASCII latency histograms (multi-byte `█` + ANSI escape codes) and colored table headers in `hammer probe` and `hammer compare`.
-- **Strict CLI input validation**: rejects `NaN`/`±Inf` on `-max-error-rate`, `-max-error-delta`, and `-weight`; validates `-mirror` mode on `hammer update`; rejects unexpected positional arguments on `hammer update` and `hammer selftest`.
-- **Edge-case safety**: fixes silent `<no value>` when `{{ data "col" }}` evaluates via `text/template` without `-data` (now always returns an explicit error), guards `buildJSONReport` against zero-start duration overflow, propagates `f.Close()` errors in `writeJSONReport`, and skips measurement monitor startup if interrupted during `-warmup`.
+- **Mid-body read errors (`engine.go`)**: truncated/reset response bodies (`io.ErrUnexpectedEOF`) and mid-body client timeouts (`net.Error.Timeout()`) are now properly classified and counted as failures/cancellations instead of silently succeeding as HTTP 200.
+- **UTF-8 BOM compatibility (`profile`)**: strips optional leading UTF-8 BOM (`\xef\xbb\xbf`) from JSON profiles and Excel-exported CSV `-data` files.
+- **TTY & Markdown formatting**: fixes column misalignment in TTY ASCII latency histograms (multi-byte `█` + ANSI escape codes), `Data in:` summary alignment, colored table headers in `hammer probe` / `hammer compare`, dynamic `Endpoint` column width in `compare`, and `|` / `` ` `` escaping in `compare -output markdown`.
+- **Strict CLI input validation**: rejects `NaN`/`±Inf` on `-max-error-rate`, `-max-error-delta`, and `-weight`; rejects negative `-slow` in `probe`; validates `-proxy` scheme+host upfront; validates `-mirror` mode on `hammer update`; rejects unexpected positional arguments on `hammer update` and `hammer selftest`.
+- **Edge-case safety**: fixes silent `<no value>` when `{{ data "col" }}` evaluates via `text/template` without `-data`, guards `buildJSONReport` against zero-start duration overflow, propagates `f.Close()` errors in `writeJSONReport`, clamps live `tick()` `Pending` >= 0, URL-escapes `update -version` tags and reports `update_available: false` when already on the requested tag, and skips measurement monitor startup if interrupted during `-warmup`.
 
 ## [v1.9.0] - 2026-12-08
 

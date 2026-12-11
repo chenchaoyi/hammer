@@ -476,8 +476,17 @@ func renderCompareText(w io.Writer, rep *CompareReport) {
 	if len(rep.PerCall) > 1 || (len(rep.PerCall) == 1 && rep.PerCall[0].Name != "") {
 		fmt.Fprintln(w)
 		fmt.Fprintln(w, po("--- Per call ---", cDim))
+		epWidth := 24
+		for _, c := range rep.PerCall {
+			if len(c.Key) > epWidth {
+				epWidth = len(c.Key)
+			}
+		}
+		if epWidth > 60 {
+			epWidth = 60
+		}
 		fmt.Fprintf(w, "  %s %s %s %s %s\n",
-			po(fmt.Sprintf("%-24s", "Endpoint"), cDim),
+			po(fmt.Sprintf("%-*s", epWidth, "Endpoint"), cDim),
 			po(fmt.Sprintf("%11s", "p95 Base"), cDim),
 			po(fmt.Sprintf("%16s", "p95 Curr"), cDim),
 			po(fmt.Sprintf("%11s", "p99 Curr"), cDim),
@@ -487,11 +496,17 @@ func renderCompareText(w io.Writer, rep *CompareReport) {
 			if c.HasP95Pct {
 				p95Str = fmt.Sprintf("%.2fms(%+.1f%%)", c.CurrP95Ms, c.P95DeltaPct)
 			}
-			fmt.Fprintf(w, "  %-24s %9.2fms %16s %9.2fms %d->%d\n",
-				c.Key, c.BaseP95Ms, p95Str, c.CurrP99Ms, c.BaseErrors, c.CurrErrors)
+			fmt.Fprintf(w, "  %-*s %9.2fms %16s %9.2fms %d->%d\n",
+				epWidth, c.Key, c.BaseP95Ms, p95Str, c.CurrP99Ms, c.BaseErrors, c.CurrErrors)
 		}
 	}
 	printChecks(w, rep.Checks)
+}
+
+func mdCodeCell(s string) string {
+	s = strings.ReplaceAll(s, "|", `\|`)
+	s = strings.ReplaceAll(s, "`", "'")
+	return "`" + s + "`"
 }
 
 func renderCompareMarkdown(w io.Writer, rep *CompareReport) {
@@ -504,7 +519,7 @@ func renderCompareMarkdown(w io.Writer, rep *CompareReport) {
 		}
 	}
 	fmt.Fprintf(w, "## hammer compare — %s\n\n", verdict)
-	fmt.Fprintf(w, "- **Baseline**: `%s`\n- **Current**: `%s`\n\n", rep.BaselinePath, rep.CurrentPath)
+	fmt.Fprintf(w, "- **Baseline**: %s\n- **Current**: %s\n\n", mdCodeCell(rep.BaselinePath), mdCodeCell(rep.CurrentPath))
 
 	fmt.Fprintln(w, "| Metric | Baseline | Current | Delta | Change |")
 	fmt.Fprintln(w, "|---|---:|---:|---:|---:|")
@@ -527,8 +542,8 @@ func renderCompareMarkdown(w io.Writer, rep *CompareReport) {
 			if c.HasP95Pct {
 				p95Chg = fmt.Sprintf("%+.2f%%", c.P95DeltaPct)
 			}
-			fmt.Fprintf(w, "| `%s` | %.2f | %.2f | %s | %.2f | %d -> %d |\n",
-				c.Key, c.BaseP95Ms, c.CurrP95Ms, p95Chg, c.CurrP99Ms, c.BaseErrors, c.CurrErrors)
+			fmt.Fprintf(w, "| %s | %.2f | %.2f | %s | %.2f | %d -> %d |\n",
+				mdCodeCell(c.Key), c.BaseP95Ms, c.CurrP95Ms, p95Chg, c.CurrP99Ms, c.BaseErrors, c.CurrErrors)
 		}
 	}
 

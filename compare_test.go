@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"encoding/json"
 	"os"
 	"path/filepath"
@@ -147,6 +148,27 @@ func TestRunCompare_passAndFailAndJSON(t *testing.T) {
 			if !strings.Contains(md, want) {
 				t.Errorf("markdown output missing %q:\n%s", want, md)
 			}
+		}
+	})
+
+	t.Run("markdown escapes pipes and backticks in endpoints", func(t *testing.T) {
+		rep := &CompareReport{
+			BaselinePath: "base|1.json",
+			CurrentPath:  "curr`2.json",
+			Metrics:      []MetricDelta{makeDelta("p99_ms", "ms", 10, 12)},
+			PerCall: []CallDelta{
+				{Key: "GET https://api.example.com/q?f=a|b`c", Method: "GET", URL: "https://api.example.com/q?f=a|b`c", BaseP95Ms: 10, CurrP95Ms: 12, HasP95Pct: true, P95DeltaPct: 20},
+				{Key: "health", Name: "health", Method: "GET", URL: "https://api.example.com/health", BaseP95Ms: 2, CurrP95Ms: 2, HasP95Pct: true, P95DeltaPct: 0},
+			},
+		}
+		var mdBuf, txtBuf bytes.Buffer
+		renderCompareMarkdown(&mdBuf, rep)
+		renderCompareText(&txtBuf, rep)
+		if !strings.Contains(mdBuf.String(), `a\|b'c`) {
+			t.Errorf("markdown did not escape pipe/backtick:\n%s", mdBuf.String())
+		}
+		if !strings.Contains(txtBuf.String(), "GET https://api.example.com/q?f=a|b`c") {
+			t.Errorf("text compare missing long endpoint:\n%s", txtBuf.String())
 		}
 	})
 }

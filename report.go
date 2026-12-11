@@ -119,7 +119,7 @@ func renderTextReport(w io.Writer, r *JSONReport, slowThreshold time.Duration) {
 	fmt.Fprintf(w, "%s     %s  (> %s)\n",
 		po("Slow:", cDim), po(strconv.FormatInt(r.Slow, 10), slowColor), slowThreshold)
 	if r.BytesReceived > 0 && r.DurationSec > 0 {
-		fmt.Fprintf(w, "%s %s  (%.2f MB/s)\n",
+		fmt.Fprintf(w, "%s  %s  (%.2f MB/s)\n",
 			po("Data in:", cDim), po(formatBytes(r.BytesReceived), cFg), r.ThroughputMBps)
 	}
 
@@ -588,6 +588,7 @@ func metricsHandler(c *Counter) http.HandlerFunc {
 			fmt.Fprintf(w, "hammer_latency_ms{quantile=\"0.9\"} %.4f\n", snap.P90)
 			fmt.Fprintf(w, "hammer_latency_ms{quantile=\"0.95\"} %.4f\n", snap.P95)
 			fmt.Fprintf(w, "hammer_latency_ms{quantile=\"0.99\"} %.4f\n", snap.P99)
+			fmt.Fprintf(w, "hammer_latency_ms_sum %.4f\n", snap.Mean*float64(snap.Count))
 			fmt.Fprintf(w, "hammer_latency_ms_count %d\n", snap.Count)
 		}
 	}

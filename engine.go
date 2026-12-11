@@ -247,6 +247,10 @@ func classifyErr(err error) netErrCategory {
 	if errors.As(err, &ue) && ue.Timeout() {
 		return netErrTimeout
 	}
+	var ne net.Error
+	if errors.As(err, &ne) && ne.Timeout() {
+		return netErrTimeout
+	}
 	if errors.Is(err, context.DeadlineExceeded) {
 		return netErrTimeout
 	}
@@ -257,6 +261,9 @@ func classifyErr(err error) netErrCategory {
 	msg := err.Error()
 	if strings.Contains(msg, "x509") || strings.Contains(msg, "tls:") {
 		return netErrTLS
+	}
+	if errors.Is(err, io.ErrUnexpectedEOF) || errors.Is(err, io.EOF) {
+		return netErrConn
 	}
 	var opErr *net.OpError
 	if errors.As(err, &opErr) {
@@ -392,6 +399,9 @@ func buildTransport(opts transportOptions) (*http.Transport, error) {
 		if err != nil {
 			return nil, fmt.Errorf("parse proxy: %w", err)
 		}
+		if u.Scheme == "" || u.Host == "" {
+			return nil, fmt.Errorf("parse proxy %q: must include scheme and host (e.g. http://127.0.0.1:8888)", opts.proxyURL)
+		}
 		tr.Proxy = http.ProxyURL(u)
 	}
 	return tr, nil
@@ -520,6 +530,26 @@ func applyRequestHeaders(req *http.Request, method, ctype string, hasBody bool, 
 	}
 	// Apply per-call / CLI headers, preserving repeatable multi-value headers
 	// while still overriding default User-Agent and auto-inferred Content-Type.
+	if len(hdrList) <= 8 {
+		for i, kv := range hdrList {
+			if strings.EqualFold(kv.Key, "Host") {
+				req.Host = kv.Value
+				continue
+			}
+			seen := false
+			for j := 0; j < i; j++ {
+				if strings.EqualFold(hdrList[j].Key, kv.Key) {
+					seen = true
+					break
+				}
+			}
+			if !seen {
+				req.Header.Del(http.CanonicalHeaderKey(kv.Key))
+			}
+			req.Header.Add(kv.Key, kv.Value)
+		}
+		return
+	}
 	cleared := make(map[string]bool, len(hdrList))
 	for _, kv := range hdrList {
 		if strings.EqualFold(kv.Key, "Host") {
@@ -725,12 +755,16 @@ func (c *Counter) hammerRequest(ctx context.Context, record bool) {
 		inspectBuf *bytes.Buffer
 		inspected  []byte
 		bodyBytes  int64
+		readErr    error
 	)
 	if c.debug || call.HasBodyAssertions() {
 		inspectBuf = inspectBufPool.Get().(*bytes.Buffer)
 		inspectBuf.Reset()
-		n, _ := io.Copy(inspectBuf, io.LimitReader(res.Body, maxInspectBodyLen))
-		rest, _ := io.Copy(io.Discard, res.Body)
+		var n, rest int64
+		n, readErr = io.Copy(inspectBuf, io.LimitReader(res.Body, maxInspectBodyLen))
+		if readErr == nil {
+			rest, readErr = io.Copy(io.Discard, res.Body)
+		}
 		bodyBytes = n + rest
 		inspected = inspectBuf.Bytes()
 		if c.debug {
@@ -744,12 +778,35 @@ func (c *Counter) hammerRequest(ctx context.Context, record bool) {
 			}
 		}()
 	} else {
-		bodyBytes, _ = io.Copy(io.Discard, res.Body)
+		bodyBytes, readErr = io.Copy(io.Discard, res.Body)
 	}
 	res.Body.Close()
 
 	doneTime := time.Now()
 	elapsed := doneTime.Sub(t0)
+
+	if readErr != nil {
+		if record {
+			if bodyBytes > 0 {
+				c.bytesRecv.Add(bodyBytes)
+			}
+			cat := classifyErr(readErr)
+			c.netErrCounts[cat].Add(1)
+			if cat == netErrCanceled {
+				c.canceledCount.Add(1)
+			} else {
+				c.errCount.Add(1)
+				call.RecordError()
+				c.recordErrorSample(cat, readErr.Error())
+			}
+		}
+		if c.debug {
+			cat := classifyErr(readErr)
+			log.Printf("response time %s %s body read err on %s %s: %v",
+				elapsed, netErrCategoryNames[cat], method, u, readErr)
+		}
+		return
+	}
 
 	if !record {
 		return
@@ -997,6 +1054,9 @@ func (c *Counter) tick() {
 	sps := sent - c.lastSent
 	pps := recv - c.lastRecv
 	backlog := sent - recv - errs - c.canceledCount.Load()
+	if backlog < 0 {
+		backlog = 0
+	}
 	c.lastSent = sent
 	c.lastRecv = recv
 

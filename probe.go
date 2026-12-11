@@ -176,8 +176,8 @@ Options:
 	if precision == 0 {
 		precision = stepRPS
 	}
-	if stepDuration <= 0 || warmup < 0 || drain < 0 || timeout <= 0 || maxConcurrency < 0 {
-		fmt.Fprintln(os.Stderr, "Error: -step-duration and -timeout must be positive; -warmup, -drain, -max-concurrency non-negative")
+	if stepDuration <= 0 || warmup < 0 || drain < 0 || timeout <= 0 || slowThreshold < 0 || maxConcurrency < 0 {
+		fmt.Fprintln(os.Stderr, "Error: -step-duration and -timeout must be positive; -warmup, -drain, -slow, -max-concurrency non-negative")
 		return exitUsage
 	}
 	if math.IsNaN(maxErrorRate) || math.IsInf(maxErrorRate, 0) || maxErrorRate > 1 || (maxErrorRate < 0 && maxErrorRate != -1) {

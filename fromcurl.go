@@ -264,6 +264,7 @@ func parseCurlTokens(tokens []string) (*parsedCurl, error) {
 		insecure   bool
 		proxyURL   string
 		hasBodyOpt bool
+		hasJSONOpt bool
 		forceGet   bool
 	)
 
@@ -322,6 +323,14 @@ func parseCurlTokens(tokens []string) (*parsedCurl, error) {
 			}
 			bodyParts = append(bodyParts, v)
 			hasBodyOpt = true
+		case tok == "--json":
+			v, err := getVal(tok)
+			if err != nil {
+				return nil, err
+			}
+			bodyParts = append(bodyParts, v)
+			hasBodyOpt = true
+			hasJSONOpt = true
 		case tok == "--url":
 			v, err := getVal(tok)
 			if err != nil {
@@ -390,6 +399,23 @@ func parseCurlTokens(tokens []string) (*parsedCurl, error) {
 			method = "POST"
 		} else {
 			method = "GET"
+		}
+	}
+
+	if hasJSONOpt {
+		hasHeader := func(name string) bool {
+			for k := range headers {
+				if strings.EqualFold(k, name) {
+					return true
+				}
+			}
+			return false
+		}
+		if !hasHeader("Content-Type") {
+			headers["Content-Type"] = "application/json"
+		}
+		if !hasHeader("Accept") {
+			headers["Accept"] = "application/json"
 		}
 	}
 

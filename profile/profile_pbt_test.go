@@ -560,3 +560,46 @@ func TestPBT_FastTemplateMatchesStdTemplate(t *testing.T) {
 		}
 	}
 }
+
+func TestProfile_UTF8BOMAndHelperAPIs(t *testing.T) {
+	// 1. UTF-8 BOM in JSON profile.
+	bomJSON := "\xef\xbb\xbf" + `[{"Name":"bom","Weight":1,"Method":"GET","URL":"http://example.com/bom"}]`
+	p, err := LoadFromReader(strings.NewReader(bomJSON))
+	if err != nil || len(p.Calls()) != 1 || p.Calls()[0].Name != "bom" {
+		t.Fatalf("BOM JSON profile failed: err=%v calls=%+v", err, p)
+	}
+
+	// 2. UTF-8 BOM in Excel-exported CSV data file.
+	bomCSV := "\xef\xbb\xbfuser_id,token\r\n101,tok1\r\n"
+	dp, err := LoadDataCSVFromReader(strings.NewReader(bomCSV))
+	if err != nil || dp.Len() != 1 {
+		t.Fatalf("BOM CSV failed: err=%v dp=%+v", err, dp)
+	}
+	row := dp.NextRow()
+	if row["user_id"] != "101" || row["token"] != "tok1" {
+		t.Fatalf("BOM CSV header not stripped: %+v", row)
+	}
+
+	// 3. Direct coverage of SingleCallWithHeaderList, ApplyDefaultAssertions,
+	//    ApplyDefaultJSONAssertions, template flags, TotalTimeNs, and Print.
+	p2, err := SingleCallWithHeaderList("POST", "http://example.com/{{ seq }}", `{"id":"{{ uuid }}"}`, "REST", []HeaderKV{
+		{Key: "X-Tag", Value: "a"},
+		{Key: "X-Tag", Value: "b"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	p2.ApplyDefaultAssertions("ok", "error")
+	p2.ApplyDefaultJSONAssertions(map[string]string{"code": "0"})
+	c := p2.Calls()[0]
+	if !c.HasURLTemplate() || !c.HasBodyTemplate() || !c.HasBodyAssertions() {
+		t.Fatalf("expected URL/body templates and body assertions to be true")
+	}
+	c.Record(1_500_000)
+	if c.TotalTimeNs() != 1_500_000 {
+		t.Fatalf("TotalTimeNs = %d", c.TotalTimeNs())
+	}
+	if out := p2.Print(); !strings.Contains(out, "Total Call: 1") {
+		t.Fatalf("unexpected Print(): %s", out)
+	}
+}
