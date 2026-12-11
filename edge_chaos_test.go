@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"runtime"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -246,10 +247,69 @@ func TestEdge_ProxyValidation_MetricsSum_RunHelp_ProbeSlow(t *testing.T) {
 		t.Errorf("runHelp(extra) = %d; want 2", code)
 	}
 
-	// probe rejects negative -slow.
+	// probe rejects negative -slow and absurdly huge -max-rps.
 	if code := runProbe([]string{"-url", srv.URL, "-slow", "-1s"}); code != exitUsage {
 		t.Errorf("probe -slow -1s = %d; want 2", code)
 	}
+	if code := runProbe([]string{"-url", srv.URL, "-max-rps", "2000000000"}); code != exitUsage {
+		t.Errorf("probe huge -max-rps = %d; want 2", code)
+	}
+
+	// runDryRun catches malformed rendered URLs / missing scheme upfront.
+	for _, badURL := range []string{"http://[::1", "/relative/path"} {
+		badProf, err := profile.SingleCall("GET", badURL, "", "", nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var buf bytes.Buffer
+		if code := runDryRun(&buf, badProf, badURL, "text"); code != exitSetup {
+			t.Errorf("runDryRun(%q) = %d; want %d", badURL, code, exitSetup)
+		}
+	}
+}
+
+func TestWorkerPool_NoGoroutineLeakAfterClose(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = w.Write([]byte("ok"))
+	}))
+	defer srv.Close()
+
+	// Settle baseline goroutine count.
+	runtime.GC()
+	time.Sleep(20 * time.Millisecond)
+	before := runtime.NumGoroutine()
+
+	prof, err := profile.SingleCall("GET", srv.URL, "", "", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	c, err := newCounter(prof, 5*time.Second, time.Second, "", false, false, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	c.quiet = true
+
+	ctx := context.Background()
+	wp := newWorkerPoolWithIdle(0, 50*time.Millisecond, func(rec bool) {
+		c.hammerRequest(ctx, rec)
+	})
+	for i := 0; i < 200; i++ {
+		wp.Submit(ctx, true)
+	}
+	wp.WaitTasks()
+	wp.Close()
+	c.Close()
+
+	// Allow closed transport reader/writer goroutines to exit.
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		if runtime.NumGoroutine() <= before+4 {
+			return
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	after := runtime.NumGoroutine()
+	t.Fatalf("goroutine count did not return near baseline: before=%d after=%d", before, after)
 }
 
 func TestUpdate_CheckSamePinnedVersion(t *testing.T) {

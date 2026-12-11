@@ -297,6 +297,13 @@ func runDryRun(w io.Writer, prof *profile.Profile, profileLabel, output string) 
 			fmt.Fprintf(os.Stderr, "Error: render template for %s %s: %v\n", call.Method, call.URL, err)
 			return exitSetup
 		}
+		if req, rerr := http.NewRequest(call.Method, u, nil); rerr != nil {
+			fmt.Fprintf(os.Stderr, "Error: invalid rendered request %s %s: %v\n", call.Method, u, rerr)
+			return exitSetup
+		} else if req.URL.Scheme == "" || req.URL.Host == "" {
+			fmt.Fprintf(os.Stderr, "Error: invalid rendered URL %q (must include scheme and host)\n", u)
+			return exitSetup
+		}
 		effHeaders := make([]profile.HeaderKV, 0, len(hdrs)+2)
 		hasUA := false
 		hasCT := false

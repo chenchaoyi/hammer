@@ -173,6 +173,10 @@ Options:
 		fmt.Fprintln(os.Stderr, "Error: require 0 < -start-rps <= -max-rps, -step-rps > 0, and -precision >= 0")
 		return exitUsage
 	}
+	if time.Second/time.Duration(maxRPS) <= 0 {
+		fmt.Fprintln(os.Stderr, "Error: -max-rps is too large")
+		return exitUsage
+	}
 	if precision == 0 {
 		precision = stepRPS
 	}
