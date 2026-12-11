@@ -2,7 +2,7 @@
 
 All notable changes to `hammer` are documented in this file.
 
-## [Unreleased]
+## [v1.10.0] - 2026-12-11
 
 ### Performance
 - **Reflection-free fast template compiler (`profile/fast_template.go`)**: compiles common built-in helpers (`uuid`, `seq`, `now`, `nowNano`, `randInt`, `randIntRange`, `randString`, `pickOne`, `env`, `pickFile`, `nextFile`, `data`) into a direct bytecode slice writing straight into the pooled scratch buffer while seamlessly falling back to `text/template` for pipelines, trim markers, and conditionals (`BenchmarkProfile_RenderTemplates`: `~7.2µs -> 0.17µs`, `1120 B -> 208 B`, `30 -> 4 allocs/op`).
