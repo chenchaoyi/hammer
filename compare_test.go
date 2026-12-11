@@ -166,6 +166,9 @@ func TestRunCompare_errors(t *testing.T) {
 		if code := runCompare([]string{"-max-p99-regression", "-5%", "a.json", "b.json"}); code != exitUsage {
 			t.Errorf("exit=%d; want %d", code, exitUsage)
 		}
+		if code := runCompare([]string{"-max-error-delta", "NaN", "a.json", "b.json"}); code != exitUsage {
+			t.Errorf("NaN max-error-delta exit=%d; want %d", code, exitUsage)
+		}
 	})
 	t.Run("missing file exits setup", func(t *testing.T) {
 		dir := t.TempDir()

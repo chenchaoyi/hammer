@@ -296,8 +296,31 @@ func TestCLI_BlackBoxBinary(t *testing.T) {
 	if code, _, _ := runBin("", "help"); code != exitOK {
 		t.Fatalf("help: code=%d", code)
 	}
+	for _, topic := range []string{"probe", "compare", "from-curl", "selftest", "update", "completion", "version"} {
+		if code, out, errOut := runBin("", "help", topic); code != exitOK || (out == "" && errOut == "") {
+			t.Fatalf("help %s: code=%d out=%q err=%q", topic, code, out, errOut)
+		}
+	}
+	if code, _, _ := runBin("", "help", "nonexistent-subcmd"); code != exitUsage {
+		t.Fatalf("help unknown: code=%d, want %d", code, exitUsage)
+	}
 	if code, _, _ := runBin("", "-unknown-flag-xyz"); code != exitUsage {
 		t.Fatalf("bad flag: code=%d, want %d", code, exitUsage)
+	}
+	if code, _, _ := runBin("", "-url", "http://127.0.0.1", "-max-error-rate", "NaN"); code != exitUsage {
+		t.Fatalf("NaN -max-error-rate: code=%d, want %d", code, exitUsage)
+	}
+	if code, _, _ := runBin("", "probe", "-url", "http://127.0.0.1", "-max-error-rate", "NaN"); code != exitUsage {
+		t.Fatalf("probe NaN -max-error-rate: code=%d, want %d", code, exitUsage)
+	}
+	if code, _, _ := runBin("", "update", "-mirror", "invalid-mirror"); code != exitUsage {
+		t.Fatalf("update bad mirror: code=%d, want %d", code, exitUsage)
+	}
+	if code, _, _ := runBin("", "update", "extra-arg"); code != exitUsage {
+		t.Fatalf("update positional arg: code=%d, want %d", code, exitUsage)
+	}
+	if code, _, _ := runBin("", "selftest", "extra-arg"); code != exitUsage {
+		t.Fatalf("selftest positional arg: code=%d, want %d", code, exitUsage)
 	}
 	if code, _, _ := runBin("", "-profile", filepath.Join(t.TempDir(), "missing.json")); code != exitSetup {
 		t.Fatalf("missing profile: code=%d, want %d", code, exitSetup)
@@ -349,6 +372,28 @@ func TestCLI_BlackBoxBinary(t *testing.T) {
 		}
 		if strings.TrimSpace(stderr) == "" {
 			t.Fatalf("expected progress/info logs on stderr when -quiet is not set")
+		}
+	}
+
+	// 3b. Root -json shorthand alias matches -output json (for both live run and -dry-run).
+	{
+		code, stdout, stderr := runBin("", "-url", srv.URL+"/ok", "-rps", "100", "-n", "5", "-json", "-quiet")
+		if code != exitOK {
+			t.Fatalf("run -json: code=%d stderr=%s", code, stderr)
+		}
+		var rep JSONReport
+		if err := json.Unmarshal([]byte(stdout), &rep); err != nil || rep.Received != 5 {
+			t.Fatalf("root -json output invalid: err=%v recv=%d stdout=%s", err, rep.Received, stdout)
+		}
+		code2, dryOut, dryErr := runBin("", "-url", srv.URL+"/ok", "-dry-run", "-json")
+		if code2 != exitOK {
+			t.Fatalf("-dry-run -json: code=%d stderr=%s", code2, dryErr)
+		}
+		var dry struct {
+			DryRun bool `json:"dry_run"`
+		}
+		if err := json.Unmarshal([]byte(dryOut), &dry); err != nil || !dry.DryRun {
+			t.Fatalf("-dry-run -json invalid: err=%v out=%s", err, dryOut)
 		}
 	}
 

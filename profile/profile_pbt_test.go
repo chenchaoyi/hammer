@@ -7,6 +7,9 @@ import (
 	"fmt"
 	"math"
 	"math/rand/v2"
+	"os"
+	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -388,4 +391,172 @@ func TestPBT_DataPoolRowCorrelation(t *testing.T) {
 		}()
 	}
 	wg.Wait()
+}
+
+// TestPBT_FastTemplateMatchesStdTemplate is a differential property test proving
+// that the reflection-free fastTemplate produces byte-identical output and errors
+// to Go's text/template across deterministic helpers, honors range/format
+// invariants for randomized helpers, and cleanly falls back to text/template for
+// advanced syntax (trim markers, pipelines, conditionals, comments).
+func TestPBT_FastTemplateMatchesStdTemplate(t *testing.T) {
+	t.Setenv("HAMMER_PBT_ENV_A", "alpha-123")
+	t.Setenv("HAMMER_PBT_ENV_B", "beta/val=42")
+
+	lineFile := filepath.Join(t.TempDir(), "lines.txt")
+	if err := os.WriteFile(lineFile, []byte("only-line\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	ClearFilePoolCache()
+	t.Cleanup(ClearFilePoolCache)
+
+	row := map[string]string{
+		"user":  "alice",
+		"token": "tok-xyz",
+		"empty": "",
+	}
+	rng := rand.New(rand.NewPCG(4242, 9999))
+
+	deterministicFrags := []string{
+		"plain/",
+		`{"k":"v"}`,
+		`{{ env "HAMMER_PBT_ENV_A" }}`,
+		`{{ env "HAMMER_PBT_ENV_B" }}`,
+		`{{ env "HAMMER_PBT_MISSING_ENV" }}`,
+		`{{ data "user" }}`,
+		`{{ data "token" }}`,
+		`{{ data "empty" }}`,
+		`{{ pickOne "solo" }}`,
+		`{{ pickOne }}`,
+		`{{ randString 0 }}`,
+		`{{ randInt 1 }}`,
+		`{{ randIntRange -5 -4 }}`,
+		`{{ randIntRange 42 43 }}`,
+		fmt.Sprintf(`{{ pickFile %q }}`, lineFile),
+		fmt.Sprintf(`{{ nextFile %q }}`, lineFile),
+		`{{ pickOne "has }} braces" }}`,
+	}
+
+	// 1. Differential equivalence: fastTemplate vs text/template on 200 random compositions.
+	for iter := 0; iter < 200; iter++ {
+		n := 1 + rng.IntN(6)
+		var sb strings.Builder
+		hasAction := false
+		for i := 0; i < n; i++ {
+			frag := deterministicFrags[rng.IntN(len(deterministicFrags))]
+			if strings.Contains(frag, "{{") {
+				hasAction = true
+			}
+			sb.WriteString(frag)
+		}
+		if !hasAction {
+			sb.WriteString(`{{ data "user" }}`)
+		}
+		text := sb.String()
+		ct, err := compileTemplate("pbt", text)
+		if err != nil {
+			t.Fatalf("iter %d compileTemplate(%q): %v", iter, text, err)
+		}
+		if ct == nil || ct.fast == nil {
+			t.Fatalf("iter %d expected fastTemplate for %q", iter, text)
+		}
+		var fastBuf, stdBuf bytes.Buffer
+		fastErr := ct.fast.execute(&fastBuf, row)
+		stdErr := ct.std.Execute(&stdBuf, renderData{Row: row})
+		if (fastErr != nil) != (stdErr != nil) {
+			t.Fatalf("iter %d err mismatch for %q: fast=%v std=%v", iter, text, fastErr, stdErr)
+		}
+		if fastBuf.String() != stdBuf.String() {
+			t.Fatalf("iter %d output mismatch for %q:\n  fast=%q\n  std =%q", iter, text, fastBuf.String(), stdBuf.String())
+		}
+	}
+
+	// 2. Error equivalence on invalid runtime arguments.
+	errCases := []struct {
+		text string
+		row  map[string]string
+	}{
+		{`{{ randInt 0 }}`, row},
+		{`{{ randInt -3 }}`, row},
+		{`{{ randIntRange 10 10 }}`, row},
+		{`{{ randIntRange 10 5 }}`, row},
+		{`{{ data "missing_col" }}`, row},
+		{`{{ data "user" }}`, nil},
+		{`{{ pickFile "/nonexistent/hammer-pbt-file.txt" }}`, row},
+		{`{{ nextFile "/nonexistent/hammer-pbt-file.txt" }}`, row},
+	}
+	for _, tc := range errCases {
+		ct, err := compileTemplate("err", tc.text)
+		if err != nil {
+			t.Fatalf("compileTemplate(%q): %v", tc.text, err)
+		}
+		if ct.fast == nil {
+			t.Fatalf("expected fastTemplate for error case %q", tc.text)
+		}
+		var fastBuf, stdBuf bytes.Buffer
+		fastErr := ct.fast.execute(&fastBuf, tc.row)
+		stdErr := ct.std.Execute(&stdBuf, renderData{Row: tc.row})
+		if fastErr == nil || stdErr == nil {
+			t.Fatalf("expected both fast and std to fail for %q: fast=%v std=%v", tc.text, fastErr, stdErr)
+		}
+	}
+
+	// 3. Randomized helpers execute via fast path and preserve format/range invariants.
+	randTmpl := `{{ uuid }}|{{ seq }}|{{ now }}|{{ nowNano }}|{{ randInt 100 }}|{{ randIntRange -10 10 }}|{{ randString 80 }}|{{ pickOne "a" "b" "c" }}`
+	ct, err := compileTemplate("rand", randTmpl)
+	if err != nil || ct == nil || ct.fast == nil {
+		t.Fatalf("expected fastTemplate for randomized helpers, err=%v ct=%+v", err, ct)
+	}
+	for i := 0; i < 50; i++ {
+		out, err := execTemplate(ct, nil)
+		if err != nil {
+			t.Fatalf("execTemplate rand: %v", err)
+		}
+		parts := strings.Split(out, "|")
+		if len(parts) != 8 {
+			t.Fatalf("expected 8 parts, got %d (%q)", len(parts), out)
+		}
+		if len(parts[0]) != 36 || parts[0][14] != '4' {
+			t.Fatalf("invalid uuid %q", parts[0])
+		}
+		if _, err := strconv.ParseInt(parts[1], 10, 64); err != nil {
+			t.Fatalf("invalid seq %q", parts[1])
+		}
+		if v, err := strconv.Atoi(parts[4]); err != nil || v < 0 || v >= 100 {
+			t.Fatalf("randInt out of range: %q", parts[4])
+		}
+		if v, err := strconv.Atoi(parts[5]); err != nil || v < -10 || v >= 10 {
+			t.Fatalf("randIntRange out of range: %q", parts[5])
+		}
+		if len(parts[6]) != 80 {
+			t.Fatalf("randString(80) len=%d", len(parts[6]))
+		}
+		if parts[7] != "a" && parts[7] != "b" && parts[7] != "c" {
+			t.Fatalf("pickOne invalid: %q", parts[7])
+		}
+	}
+
+	// 4. Advanced text/template syntax must fall back to std template cleanly.
+	fallbackCases := []struct {
+		text string
+		want string
+	}{
+		{`x {{- pickOne "ok" -}} y`, "xoky"},
+		{`{{ pickOne "hi" | printf "%s!" }}`, "hi!"},
+		{`{{/* comment */}}ok`, "ok"},
+		{`{{ if true }}yes{{ end }}`, "yes"},
+		{`{{ .Data "user" }}`, "alice"},
+	}
+	for _, tc := range fallbackCases {
+		ct, err := compileTemplate("fb", tc.text)
+		if err != nil {
+			t.Fatalf("compileTemplate(%q): %v", tc.text, err)
+		}
+		if ct.fast != nil {
+			t.Errorf("expected fallback to text/template for %q, but got fastTemplate", tc.text)
+		}
+		got, err := execTemplate(ct, row)
+		if err != nil || got != tc.want {
+			t.Errorf("execTemplate(%q) = %q, %v; want %q", tc.text, got, err, tc.want)
+		}
+	}
 }

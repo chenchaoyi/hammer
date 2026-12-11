@@ -209,7 +209,7 @@ Options:
 		fmt.Fprintf(os.Stderr, "Error: -max-rps-drop: %v\n", err)
 		return exitUsage
 	}
-	if *maxErrDelta > 1 || (*maxErrDelta < 0 && *maxErrDelta != -1) {
+	if math.IsNaN(*maxErrDelta) || math.IsInf(*maxErrDelta, 0) || *maxErrDelta > 1 || (*maxErrDelta < 0 && *maxErrDelta != -1) {
 		fmt.Fprintln(os.Stderr, "Error: -max-error-delta must be in [0,1] (or -1 to disable)")
 		return exitUsage
 	}
@@ -459,8 +459,12 @@ func renderCompareText(w io.Writer, rep *CompareReport) {
 	fmt.Fprintf(w, "%s %s\n", po("Baseline:", cDim), rep.BaselinePath)
 	fmt.Fprintf(w, "%s  %s\n\n", po("Current:", cDim), rep.CurrentPath)
 
-	fmt.Fprintf(w, "  %-14s %12s %12s %14s %10s\n",
-		po("Metric", cDim), po("Baseline", cDim), po("Current", cDim), po("Delta", cDim), po("Change", cDim))
+	fmt.Fprintf(w, "  %s %s %s %s %s\n",
+		po(fmt.Sprintf("%-14s", "Metric"), cDim),
+		po(fmt.Sprintf("%12s", "Baseline"), cDim),
+		po(fmt.Sprintf("%12s", "Current"), cDim),
+		po(fmt.Sprintf("%14s", "Delta"), cDim),
+		po(fmt.Sprintf("%10s", "Change"), cDim))
 	for _, m := range rep.Metrics {
 		pct := "n/a"
 		if m.HasPctBase {
@@ -472,8 +476,12 @@ func renderCompareText(w io.Writer, rep *CompareReport) {
 	if len(rep.PerCall) > 1 || (len(rep.PerCall) == 1 && rep.PerCall[0].Name != "") {
 		fmt.Fprintln(w)
 		fmt.Fprintln(w, po("--- Per call ---", cDim))
-		fmt.Fprintf(w, "  %-24s %10s %10s %10s %10s\n",
-			po("Endpoint", cDim), po("p95 Base", cDim), po("p95 Curr", cDim), po("p99 Curr", cDim), po("Err Base->Curr", cDim))
+		fmt.Fprintf(w, "  %s %s %s %s %s\n",
+			po(fmt.Sprintf("%-24s", "Endpoint"), cDim),
+			po(fmt.Sprintf("%11s", "p95 Base"), cDim),
+			po(fmt.Sprintf("%16s", "p95 Curr"), cDim),
+			po(fmt.Sprintf("%11s", "p99 Curr"), cDim),
+			po("Err Base->Curr", cDim))
 		for _, c := range rep.PerCall {
 			p95Str := fmt.Sprintf("%.2fms", c.CurrP95Ms)
 			if c.HasP95Pct {

@@ -1,6 +1,6 @@
 # CLI Flags Reference
 
-Run `hammer -h` for the grouped live reference, or `hammer <subcommand> -h` for subcommand options (`probe`, `compare`, `selftest`, `update`, `completion`).
+Run `hammer -h` for the grouped live reference, or `hammer help <subcommand>` / `hammer <subcommand> -h` for subcommand options (`probe`, `compare`, `from-curl`, `selftest`, `update`, `completion`).
 
 ## Target & Payload
 
@@ -67,6 +67,7 @@ Any configured `-max-*` flag turns the run into a pass/fail gate (exit `1` on br
 | Flag | Default | Description |
 |---|---|---|
 | `-output` | `text` | Final report format on stdout: `text` or `json` (all logs stay on stderr). |
+| `-json` | `false` | Shorthand alias for `-output json` (also supported on `probe`, `compare`, `selftest`, and `update -check`). |
 | `-json-out` | `""` | Also write the structured JSON report to this file path (can be combined with `-output text`). |
 | `-dry-run` | `false` | Validate profile/templates and print rendered request previews without sending traffic. |
 | `-stats-addr` | `""` | Listen address for live `/stats` (text or `?format=json`) and `/metrics` (Prometheus). Empty disables. |

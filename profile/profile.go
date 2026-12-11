@@ -3,9 +3,7 @@ package profile
 import (
 	"bufio"
 	"bytes"
-	"encoding/binary"
 	"encoding/csv"
-	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -199,14 +197,13 @@ type Call struct {
 
 	// headerList preserves multi-value headers (e.g. repeated CLI -header flags).
 	headerList      []HeaderKV
-	headerListTmpls map[int]*template.Template
+	headerListTmpls map[int]*compiledTmpl
 	expectStatusSet map[int]bool
 	randomWeight    float32
-	urlTmpl         *template.Template // nil when URL has no {{ }} placeholders
-	bodyTmpl        *template.Template
-	headerTmpls     map[string]*template.Template // nil when no header value has {{ }}
-	staticURL       *url.URL                      // pre-parsed URL when urlTmpl == nil
-	usesDataPool    bool
+	urlTmpl         *compiledTmpl // nil when URL has no {{ }} placeholders
+	bodyTmpl        *compiledTmpl
+	headerTmpls     map[string]*compiledTmpl // nil when no header value has {{ }}
+	staticURL       *url.URL                 // pre-parsed URL when urlTmpl == nil
 	count           atomic.Int64
 	errCount        atomic.Int64
 	totalTimeNs     atomic.Int64
@@ -293,14 +290,15 @@ type renderData struct {
 	Row map[string]string
 }
 
-func execTemplate(t *template.Template, row map[string]string) (string, error) {
+func execTemplate(t *compiledTmpl, row map[string]string) (string, error) {
 	b := tmplBufPool.Get().(*bytes.Buffer)
 	b.Reset()
-	var data any
-	if row != nil {
-		data = renderData{Row: row}
+	var err error
+	if t.fast != nil {
+		err = t.fast.execute(b, row)
+	} else {
+		err = t.std.Execute(b, renderData{Row: row})
 	}
-	err := t.Execute(b, data)
 	var out string
 	if err == nil {
 		out = b.String()
@@ -501,11 +499,11 @@ func (p *Profile) ApplyDefaultHeaderList(defaults []HeaderKV) error {
 			c.Headers[kv.Key] = kv.Value
 			if t != nil {
 				if c.headerTmpls == nil {
-					c.headerTmpls = make(map[string]*template.Template)
+					c.headerTmpls = make(map[string]*compiledTmpl)
 				}
 				c.headerTmpls[kv.Key] = t
 				if c.headerListTmpls == nil {
-					c.headerListTmpls = make(map[int]*template.Template)
+					c.headerListTmpls = make(map[int]*compiledTmpl)
 				}
 				c.headerListTmpls[idx] = t
 			}
@@ -556,7 +554,7 @@ func (c *Call) initHeaderListFromMap() {
 		c.headerList = append(c.headerList, HeaderKV{Key: k, Value: c.Headers[k]})
 		if t, ok := c.headerTmpls[k]; ok {
 			if c.headerListTmpls == nil {
-				c.headerListTmpls = make(map[int]*template.Template)
+				c.headerListTmpls = make(map[int]*compiledTmpl)
 			}
 			c.headerListTmpls[i] = t
 		}
@@ -743,11 +741,11 @@ func (p *Profile) add(c *Call) error {
 			}
 			if t != nil {
 				if c.headerListTmpls == nil {
-					c.headerListTmpls = make(map[int]*template.Template)
+					c.headerListTmpls = make(map[int]*compiledTmpl)
 				}
 				c.headerListTmpls[i] = t
 				if c.headerTmpls == nil {
-					c.headerTmpls = make(map[string]*template.Template)
+					c.headerTmpls = make(map[string]*compiledTmpl)
 				}
 				c.headerTmpls[kv.Key] = t
 			}
@@ -760,7 +758,7 @@ func (p *Profile) add(c *Call) error {
 			}
 			if t != nil {
 				if c.headerTmpls == nil {
-					c.headerTmpls = make(map[string]*template.Template)
+					c.headerTmpls = make(map[string]*compiledTmpl)
 				}
 				c.headerTmpls[k] = t
 			}
@@ -886,42 +884,29 @@ func randString(n int) string {
 }
 
 func newUUIDv4() string {
-	var b [16]byte
-	binary.LittleEndian.PutUint64(b[0:8], rand.Uint64())
-	binary.LittleEndian.PutUint64(b[8:16], rand.Uint64())
-	b[6] = (b[6] & 0x0f) | 0x40 // version 4
-	b[8] = (b[8] & 0x3f) | 0x80 // variant 10xx
 	var out [36]byte
-	hex.Encode(out[0:8], b[0:4])
-	out[8] = '-'
-	hex.Encode(out[9:13], b[4:6])
-	out[13] = '-'
-	hex.Encode(out[14:18], b[6:8])
-	out[18] = '-'
-	hex.Encode(out[19:23], b[8:10])
-	out[23] = '-'
-	hex.Encode(out[24:36], b[10:16])
+	writeUUIDv4(&out)
 	return string(out[:])
 }
 
 // compileTemplate returns nil (no error) when text contains no template
-// markers, so callers can skip Execute() and avoid allocations.
-// Supports {{ data "col" }} by rewriting it to {{ index .Row "col" }}? Even
-// cleaner: register a "data" method on renderData or provide a helper that
-// accesses .Row cleanly via a custom FuncMap wrapper?
-// Wait: text/template functions don't automatically receive dot (`.`), UNLESS
-// passed explicitly or exposed via method `{{ .Data "col" }}` OR we support
-// BOTH `{{ data . "col" }}` and `{{ .Data "col" }}` — OR even better: rewrite
-// `{{ data "col" }}` cleanly at compile time, OR pass dot automatically!
-// Let's provide a tiny compile-time helper so `{{ data "user_id" }}` just works!
-func compileTemplate(name, text string) (*template.Template, error) {
+// markers, so callers can skip template execution and avoid allocations.
+// Common built-in helpers compile into a reflection-free fastTemplate while
+// still validating full text/template syntax for seamless fallback.
+func compileTemplate(name, text string) (*compiledTmpl, error) {
 	if !strings.Contains(text, "{{") {
 		return nil, nil
 	}
-	// Allow ergonomic {{ data "col" }} syntax (without requiring the user to
-	// write `{{ .Data "col" }}`) by binding it to renderData.Data.
+	// Allow ergonomic {{ data "col" }} syntax by binding it to renderData.Data.
 	processed := rewriteDataCalls(text)
-	return template.New(name).Funcs(tmplFuncs).Parse(processed)
+	std, err := template.New(name).Funcs(tmplFuncs).Parse(processed)
+	if err != nil {
+		return nil, err
+	}
+	return &compiledTmpl{
+		fast: tryCompileFast(text),
+		std:  std,
+	}, nil
 }
 
 // Data returns the value of column col from the current request's CSV row.

@@ -201,7 +201,8 @@ func TestContract_ReportMatchesJSONSchema(t *testing.T) {
 }
 
 // TestContract_CompletionsCoverMainFlags guards against adding a new CLI flag
-// in hammer.go and forgetting to expose it in bash/zsh shell completions.
+// in hammer.go or subcommands and forgetting to expose it in bash/zsh/fish
+// shell completions.
 func TestContract_CompletionsCoverMainFlags(t *testing.T) {
 	requiredMainFlags := []string{
 		"-url", "-profile", "-method", "-body", "-content-type", "-header", "-data",
@@ -211,7 +212,7 @@ func TestContract_CompletionsCoverMainFlags(t *testing.T) {
 		"-no-trace", "-no-redirect", "-cert", "-key", "-cacert",
 		"-ok", "-expect-body-contains", "-expect-body-not-contains", "-expect-json",
 		"-max-error-rate", "-max-p50", "-max-p95", "-max-p99",
-		"-output", "-json-out", "-stats-addr", "-dry-run", "-quiet", "-debug", "-version",
+		"-output", "-json", "-json-out", "-stats-addr", "-dry-run", "-quiet", "-debug", "-version",
 	}
 	for _, f := range requiredMainFlags {
 		if !strings.Contains(bashCompletionScript, f) {
@@ -219,6 +220,43 @@ func TestContract_CompletionsCoverMainFlags(t *testing.T) {
 		}
 		if !strings.Contains(zshCompletionScript, f) {
 			t.Errorf("zshCompletionScript missing flag %q", f)
+		}
+		fishOpt := "-o " + strings.TrimPrefix(f, "-")
+		if !strings.Contains(fishCompletionScript, fishOpt) {
+			t.Errorf("fishCompletionScript missing flag %q (%q)", f, fishOpt)
+		}
+	}
+
+	requiredSubcmdFlags := map[string][]string{
+		"probe": {
+			"url", "profile", "method", "body", "content-type", "header", "data",
+			"start-rps", "step-rps", "max-rps", "adaptive", "precision", "step-duration",
+			"warmup", "drain", "timeout", "slow", "proxy", "insecure", "http1",
+			"disable-keepalive", "disable-compression", "no-trace", "no-redirect",
+			"cert", "key", "cacert", "max-concurrency", "ok",
+			"expect-body-contains", "expect-body-not-contains", "expect-json",
+			"max-error-rate", "max-p50", "max-p95", "max-p99", "output", "json", "quiet",
+		},
+		"compare": {
+			"output", "json", "max-p50-regression", "max-p95-regression",
+			"max-p99-regression", "max-rps-drop", "max-error-delta",
+		},
+		"from-curl": {"format", "name", "weight"},
+		"selftest":  {"output", "json"},
+		"update":    {"check", "version", "y", "yes", "mirror", "output", "json"},
+	}
+	for sc, flags := range requiredSubcmdFlags {
+		for _, f := range flags {
+			fishLine := "__fish_seen_subcommand_from " + sc + `" -o ` + f
+			if !strings.Contains(fishCompletionScript, fishLine) {
+				t.Errorf("fishCompletionScript missing %s flag -%s", sc, f)
+			}
+			if !strings.Contains(bashCompletionScript, "-"+f) {
+				t.Errorf("bashCompletionScript missing %s flag -%s", sc, f)
+			}
+			if !strings.Contains(zshCompletionScript, "-"+f) {
+				t.Errorf("zshCompletionScript missing %s flag -%s", sc, f)
+			}
 		}
 	}
 

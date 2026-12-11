@@ -2,6 +2,23 @@
 
 All notable changes to `hammer` are documented in this file.
 
+## [Unreleased]
+
+### Performance
+- **Reflection-free fast template compiler (`profile/fast_template.go`)**: compiles common built-in helpers (`uuid`, `seq`, `now`, `nowNano`, `randInt`, `randIntRange`, `randString`, `pickOne`, `env`, `pickFile`, `nextFile`, `data`) into a direct bytecode slice writing straight into the pooled scratch buffer while seamlessly falling back to `text/template` for pipelines, trim markers, and conditionals (`BenchmarkProfile_RenderTemplates`: `~7.2µs -> 0.74µs`, `1120 B -> 207 B`, `30 -> 4 allocs/op`).
+- **Pre-compiled response body assertions (`engine.go`)**: pre-computes `[]byte` needles for `-expect-body-contains`/`-expect-body-not-contains` and pre-sorted/pre-split JSON paths for `-expect-json` once per call instead of per request.
+
+### Added
+- **Root `-json` shorthand flag**: `hammer -url ... -json` (and `-dry-run -json`) now works consistently alongside `probe`, `compare`, `selftest`, and `update -check`.
+- **Subcommand help dispatch**: `hammer help <subcommand>` displays help for `probe`, `compare`, `from-curl`, `selftest`, `update`, `completion`, and `version` (and exits `2` on unknown topics).
+- **Enhanced `hammer from-curl`**: supports bash/DevTools ANSI-C quoting (`$'...'`), curl `-G`/`--get` query-string appending for `-d`/`--data`, and `-x`/`--proxy` forwarding in `-format cmd`.
+- **Complete shell completions**: brings `fish`, `zsh`, and `bash` completions to 100% parity across all main and subcommand flags, guarded by `TestContract_CompletionsCoverMainFlags`.
+
+### Fixed
+- **TTY alignment**: fixes column misalignment in TTY ASCII latency histograms (multi-byte `█` + ANSI escape codes) and colored table headers in `hammer probe` and `hammer compare`.
+- **Strict CLI input validation**: rejects `NaN`/`±Inf` on `-max-error-rate`, `-max-error-delta`, and `-weight`; validates `-mirror` mode on `hammer update`; rejects unexpected positional arguments on `hammer update` and `hammer selftest`.
+- **Edge-case safety**: fixes silent `<no value>` when `{{ data "col" }}` evaluates via `text/template` without `-data` (now always returns an explicit error), guards `buildJSONReport` against zero-start duration overflow, propagates `f.Close()` errors in `writeJSONReport`, and skips measurement monitor startup if interrupted during `-warmup`.
+
 ## [v1.9.0] - 2026-12-08
 
 ### Performance

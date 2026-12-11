@@ -945,4 +945,124 @@ func TestGuardrail_HotPathAllocations(t *testing.T) {
 	}); allocs != 0 {
 		t.Fatalf("workerPool.Submit allocs=%.1f, want 0", allocs)
 	}
+
+	// 4. Fast compiled templates (URL + Body + Header) must stay at <= 5 allocs/op
+	//    (down from 30 allocs/op with reflection-based text/template).
+	tmplProf, err := profile.SingleCall("POST",
+		"https://example.com/items/{{ randInt 1000 }}?seq={{ seq }}",
+		`{"id":"{{ uuid }}","tag":"{{ randString 12 }}"}`,
+		"REST",
+		map[string]string{"X-Trace-Id": "{{ uuid }}"},
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tmplCall := tmplProf.NextCall()
+	// Warm pool once.
+	_, _, _, _ = tmplCall.RenderRequest(nil)
+	if allocs := testing.AllocsPerRun(200, func() {
+		_, _, _, _ = tmplCall.RenderRequest(nil)
+	}); allocs > 5 {
+		t.Fatalf("templated RenderRequest allocs=%.1f, want <= 5", allocs)
+	}
+}
+
+// TestPBT_CompiledAssertionsEquivalence verifies that buildCompiledAssertions +
+// checkExpectJSONCompiled produces identical pass/fail decisions and error
+// messages as checkExpectJSONBytes, and tests zero-start buildJSONReport safety
+// and visual alignment of renderLatencyHistogram.
+func TestPBT_CompiledAssertionsEquivalence(t *testing.T) {
+	rng := rand.New(rand.NewPCG(13579, 24680))
+	bodies := [][]byte{
+		[]byte(`{"code":0,"data":{"id":42,"items":[{"name":"a"},{"name":"b"}]}}`),
+		[]byte(`{"code":1,"data":{"id":42}}`),
+		[]byte(`{"code":0}`),
+		[]byte(`not-json`),
+	}
+	expectSets := []map[string]string{
+		{"code": "0", "data.id": "42", "data.items.1.name": "b"},
+		{"code": "0", "data.missing": "x"},
+		{"data.items.0.name": "a", "code": "0"},
+		{"code": "999"},
+	}
+
+	for iter := 0; iter < 100; iter++ {
+		body := bodies[rng.IntN(len(bodies))]
+		exp := expectSets[rng.IntN(len(expectSets))]
+		call := &profile.Call{ExpectJSON: exp}
+		ca := buildCompiledAssertions(call)
+		if ca == nil || len(ca.expectJSON) != len(exp) {
+			t.Fatalf("iter %d invalid compiledAssertions: %+v", iter, ca)
+		}
+		errCompiled := checkExpectJSONCompiled(body, ca.expectJSON)
+		errPlain := checkExpectJSONBytes(body, exp)
+		if (errCompiled == nil) != (errPlain == nil) {
+			t.Fatalf("iter %d pass/fail mismatch: compiled=%v plain=%v", iter, errCompiled, errPlain)
+		}
+		if errCompiled != nil && errCompiled.Error() != errPlain.Error() {
+			t.Fatalf("iter %d error text mismatch:\n  compiled=%q\n  plain   =%q", iter, errCompiled.Error(), errPlain.Error())
+		}
+	}
+
+	// Zero start time must never overflow DurationSec to ~292 years.
+	prof, err := profile.SingleCall("GET", "http://example.com/health", "", "", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	c, err := newCounter(prof, time.Second, time.Second, "", false, false, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.Close()
+	rep := c.buildJSONReport(time.Time{}, time.Now(), 10, "zero-start")
+	if rep.DurationSec != 0 || rep.AchievedRPS != 0 {
+		t.Fatalf("zero-start buildJSONReport overflowed: dur=%v rps=%v", rep.DurationSec, rep.AchievedRPS)
+	}
+
+	// Histogram rows must align counts cleanly even with multi-byte █ and ANSI colors.
+	origColor := colorOut
+	colorOut = true
+	t.Cleanup(func() { colorOut = origColor })
+	var hb bytes.Buffer
+	renderLatencyHistogram(&hb, []hist.Bin{
+		{LowMs: 1, HighMs: 2, Count: 100},
+		{LowMs: 2, HighMs: 3, Count: 50},
+		{LowMs: 3, HighMs: 4, Count: 1},
+		{LowMs: 4, HighMs: 5, Count: 0},
+	})
+	stripANSI := func(s string) string {
+		var out strings.Builder
+		for i := 0; i < len(s); i++ {
+			if s[i] == '\x1b' && i+1 < len(s) && s[i+1] == '[' {
+				for i < len(s) && s[i] != 'm' {
+					i++
+				}
+				continue
+			}
+			out.WriteByte(s[i])
+		}
+		return out.String()
+	}
+	var countCols []int
+	for _, line := range strings.Split(strings.TrimSpace(hb.String()), "\n") {
+		plain := stripANSI(line)
+		if !strings.Contains(plain, " ms  ") {
+			continue
+		}
+		// Find visual rune column where the trailing count starts (after bar + padding).
+		idx := strings.LastIndexByte(plain, ' ')
+		if idx < 0 {
+			t.Fatalf("unexpected histogram row: %q", plain)
+		}
+		countCols = append(countCols, utf8.RuneCountInString(plain[:idx]))
+	}
+	if len(countCols) != 4 {
+		t.Fatalf("expected 4 histogram rows, got %d:\n%s", len(countCols), hb.String())
+	}
+	for i := 1; i < len(countCols); i++ {
+		if countCols[i] != countCols[0] {
+			t.Fatalf("histogram count column misaligned: row 0 col=%d, row %d col=%d\n%s",
+				countCols[0], i, countCols[i], hb.String())
+		}
+	}
 }

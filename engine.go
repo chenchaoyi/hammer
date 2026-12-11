@@ -185,6 +185,49 @@ type preparedCall struct {
 	staticBodyBytes []byte
 }
 
+type compiledJSONExpect struct {
+	path  string
+	parts []string
+	want  string
+}
+
+// compiledAssertions pre-computes []byte needles and sorted/split JSON paths
+// once per Call so hot-path response validation avoids per-request allocations.
+type compiledAssertions struct {
+	expectContains    []byte
+	expectNotContains []byte
+	expectJSON        []compiledJSONExpect
+}
+
+func buildCompiledAssertions(call *profile.Call) *compiledAssertions {
+	if call == nil || !call.HasBodyAssertions() {
+		return nil
+	}
+	ca := &compiledAssertions{}
+	if call.ExpectContains != "" {
+		ca.expectContains = []byte(call.ExpectContains)
+	}
+	if call.ExpectNotContains != "" {
+		ca.expectNotContains = []byte(call.ExpectNotContains)
+	}
+	if len(call.ExpectJSON) > 0 {
+		paths := make([]string, 0, len(call.ExpectJSON))
+		for p := range call.ExpectJSON {
+			paths = append(paths, p)
+		}
+		sort.Strings(paths)
+		ca.expectJSON = make([]compiledJSONExpect, len(paths))
+		for i, p := range paths {
+			ca.expectJSON[i] = compiledJSONExpect{
+				path:  p,
+				parts: strings.Split(p, "."),
+				want:  call.ExpectJSON[p],
+			}
+		}
+	}
+	return ca
+}
+
 // ErrorSample captures a deduplicated representative failure message and how
 // many times it was observed during the run.
 type ErrorSample struct {
@@ -288,7 +331,9 @@ type Counter struct {
 	disableTrace  bool
 	singleCall    *profile.Call
 	singlePrep    *preparedCall
+	singleAssert  *compiledAssertions
 	prepared      map[*profile.Call]*preparedCall
+	assertions    map[*profile.Call]*compiledAssertions
 	debug         bool
 	quiet         bool // suppress per-response "Slow response" lines
 }
@@ -388,11 +433,18 @@ func newCounterWithOptions(p *profile.Profile, timeout, slow time.Duration, opts
 		if len(calls) == 1 {
 			c.singleCall = calls[0]
 			c.singlePrep = buildPreparedCall(calls[0], defaultUA)
+			c.singleAssert = buildCompiledAssertions(calls[0])
 		} else if len(calls) > 1 {
 			c.prepared = make(map[*profile.Call]*preparedCall, len(calls))
 			for _, call := range calls {
 				if prep := buildPreparedCall(call, defaultUA); prep != nil {
 					c.prepared[call] = prep
+				}
+				if ca := buildCompiledAssertions(call); ca != nil {
+					if c.assertions == nil {
+						c.assertions = make(map[*profile.Call]*compiledAssertions, len(calls))
+					}
+					c.assertions[call] = ca
 				}
 			}
 		}
@@ -758,30 +810,59 @@ func (c *Counter) hammerRequest(ctx context.Context, record bool) {
 		return
 	}
 
-	if call.ExpectContains != "" && !bytes.Contains(inspected, []byte(call.ExpectContains)) {
-		msg := fmt.Sprintf("response body missing %q", call.ExpectContains)
-		if c.debug {
-			log.Printf("assertion failed for %s %s: %s", method, u, msg)
-		}
-		c.errCount.Add(1)
-		c.netErrCounts[netErrAssertion].Add(1)
-		call.RecordError()
-		c.recordErrorSample(netErrAssertion, msg)
-		return
+	var ca *compiledAssertions
+	if call == c.singleCall {
+		ca = c.singleAssert
+	} else if c.assertions != nil {
+		ca = c.assertions[call]
 	}
-	if call.ExpectNotContains != "" && bytes.Contains(inspected, []byte(call.ExpectNotContains)) {
-		msg := fmt.Sprintf("response body contained forbidden %q", call.ExpectNotContains)
-		if c.debug {
-			log.Printf("assertion failed for %s %s: %s", method, u, msg)
+
+	if call.ExpectContains != "" {
+		var needle []byte
+		if ca != nil && len(ca.expectContains) > 0 {
+			needle = ca.expectContains
+		} else {
+			needle = []byte(call.ExpectContains)
 		}
-		c.errCount.Add(1)
-		c.netErrCounts[netErrAssertion].Add(1)
-		call.RecordError()
-		c.recordErrorSample(netErrAssertion, msg)
-		return
+		if !bytes.Contains(inspected, needle) {
+			msg := fmt.Sprintf("response body missing %q", call.ExpectContains)
+			if c.debug {
+				log.Printf("assertion failed for %s %s: %s", method, u, msg)
+			}
+			c.errCount.Add(1)
+			c.netErrCounts[netErrAssertion].Add(1)
+			call.RecordError()
+			c.recordErrorSample(netErrAssertion, msg)
+			return
+		}
+	}
+	if call.ExpectNotContains != "" {
+		var needle []byte
+		if ca != nil && len(ca.expectNotContains) > 0 {
+			needle = ca.expectNotContains
+		} else {
+			needle = []byte(call.ExpectNotContains)
+		}
+		if bytes.Contains(inspected, needle) {
+			msg := fmt.Sprintf("response body contained forbidden %q", call.ExpectNotContains)
+			if c.debug {
+				log.Printf("assertion failed for %s %s: %s", method, u, msg)
+			}
+			c.errCount.Add(1)
+			c.netErrCounts[netErrAssertion].Add(1)
+			call.RecordError()
+			c.recordErrorSample(netErrAssertion, msg)
+			return
+		}
 	}
 	if len(call.ExpectJSON) > 0 {
-		if jerr := checkExpectJSONBytes(inspected, call.ExpectJSON); jerr != nil {
+		var jerr error
+		if ca != nil && len(ca.expectJSON) > 0 {
+			jerr = checkExpectJSONCompiled(inspected, ca.expectJSON)
+		} else {
+			jerr = checkExpectJSONBytes(inspected, call.ExpectJSON)
+		}
+		if jerr != nil {
 			msg := jerr.Error()
 			if c.debug {
 				log.Printf("assertion failed for %s %s: %s", method, u, msg)
@@ -840,9 +921,33 @@ func checkExpectJSONBytes(body []byte, expectations map[string]string) error {
 	return nil
 }
 
+func checkExpectJSONCompiled(body []byte, expectations []compiledJSONExpect) error {
+	dec := json.NewDecoder(bytes.NewReader(body))
+	dec.UseNumber()
+	var root any
+	if err := dec.Decode(&root); err != nil {
+		return fmt.Errorf("response body is not valid JSON: %v", err)
+	}
+	for _, exp := range expectations {
+		val, ok := lookupJSONPathParts(root, exp.parts)
+		if !ok {
+			return fmt.Errorf("json field %q not found", exp.path)
+		}
+		got := formatJSONScalar(val)
+		if got != exp.want {
+			return fmt.Errorf("json field %q: got %q, want %q", exp.path, got, exp.want)
+		}
+	}
+	return nil
+}
+
 func lookupJSONPath(root any, path string) (any, bool) {
+	return lookupJSONPathParts(root, strings.Split(path, "."))
+}
+
+func lookupJSONPathParts(root any, parts []string) (any, bool) {
 	cur := root
-	for _, seg := range strings.Split(path, ".") {
+	for _, seg := range parts {
 		switch node := cur.(type) {
 		case map[string]any:
 			next, ok := node[seg]

@@ -210,8 +210,9 @@ func renderLatencyHistogram(w io.Writer, bins []hist.Bin) {
 			width = 1
 		}
 		bar := strings.Repeat("█", width)
-		fmt.Fprintf(w, "  %7.2f - %7.2f ms  %-32s %d\n",
-			b.LowMs, b.HighMs, po(bar, cCyan), b.Count)
+		pad := strings.Repeat(" ", maxWidth-width)
+		fmt.Fprintf(w, "  %7.2f - %7.2f ms  %s%s %d\n",
+			b.LowMs, b.HighMs, po(bar, cCyan), pad, b.Count)
 	}
 }
 
@@ -437,7 +438,10 @@ func (c *Counter) buildJSONReport(start, end time.Time, rps int, profilePath str
 
 	received := c.recvCount.Load()
 	errs := c.errCount.Load()
-	durSec := end.Sub(start).Seconds()
+	durSec := 0.0
+	if !start.IsZero() && !end.IsZero() && end.After(start) {
+		durSec = end.Sub(start).Seconds()
+	}
 	achieved := 0.0
 	if durSec > 0 {
 		achieved = float64(received) / durSec
@@ -509,8 +513,12 @@ func writeJSONReport(path string, r *JSONReport) error {
 	if err != nil {
 		return err
 	}
-	defer f.Close()
-	return encodeJSONReport(f, r)
+	encErr := encodeJSONReport(f, r)
+	closeErr := f.Close()
+	if encErr != nil {
+		return encErr
+	}
+	return closeErr
 }
 
 // statsHandler serves live runtime counters as plain text by default, or JSON

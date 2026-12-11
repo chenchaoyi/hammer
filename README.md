@@ -125,7 +125,7 @@ hammer selftest -output json    # offline end-to-end smoke test (no external tar
 | [skills/hammer/SKILL.md](skills/hammer/SKILL.md) | Open-standard Agent Skill for driving `hammer` |
 | [CHANGELOG.md](CHANGELOG.md) | Release history |
 
-Run `hammer -h` (or `hammer <subcommand> -h`) anytime for grouped inline help.
+Run `hammer -h` (or `hammer help <subcommand>` / `hammer <subcommand> -h`) anytime for grouped inline help.
 
 ## Development
 
@@ -142,8 +142,8 @@ go run ./cmd/testserver          # local benchmark/chaos target on :9000 (/hello
 Pushing an annotated `v*` tag triggers [.github/workflows/release.yml](.github/workflows/release.yml) + [GoReleaser](.goreleaser.yaml) to build all 5 targets, publish archives + `SHA256SUMS` + `install.sh`, and update `Casks/hammer.rb` in `chenchaoyi/homebrew-tap`:
 
 ```shell
-git tag -a v1.7.0 -m "v1.7.0"
-git push origin v1.7.0
+git tag -a v1.9.0 -m "v1.9.0"
+git push origin v1.9.0
 ```
 
 ## Layout

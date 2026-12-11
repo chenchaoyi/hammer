@@ -54,6 +54,10 @@ Options:
 		}
 		return exitUsage
 	}
+	if fs.NArg() > 0 {
+		fmt.Fprintf(os.Stderr, "Error: unexpected positional argument %q\n", fs.Arg(0))
+		return exitUsage
+	}
 	switch *output {
 	case "text", "json":
 	default:

@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"log"
+	"math"
 	"net"
 	"net/http"
 	"os"
@@ -193,6 +194,7 @@ Assertions & SLOs (drive exit code 1 on failure):
 
 Output & Diagnostics:
   -output string                Report format: text or json (stdout; logs stay on stderr)
+  -json                         Emit JSON report to stdout (alias for -output json)
   -json-out string              Also write structured JSON report to this file
   -dry-run                      Validate profile & preview rendered requests without sending traffic
   -stats-addr string            Serve live /stats (text or ?format=json) & /metrics (Prometheus)
@@ -231,12 +233,46 @@ func main() {
 			fmt.Printf("hammer %s\n", version)
 			os.Exit(exitOK)
 		case "help":
-			flag.CommandLine.SetOutput(os.Stdout)
-			usage()
-			os.Exit(exitOK)
+			os.Exit(runHelp(os.Args[2:]))
 		}
 	}
 	os.Exit(run())
+}
+
+func runHelp(args []string) int {
+	if len(args) == 0 {
+		flag.CommandLine.SetOutput(os.Stdout)
+		usage()
+		return exitOK
+	}
+	if len(args) > 1 {
+		fmt.Fprintf(os.Stderr, "Error: unexpected argument %q for help\n", args[1])
+		return exitUsage
+	}
+	switch args[0] {
+	case "help", "-h", "--help":
+		flag.CommandLine.SetOutput(os.Stdout)
+		usage()
+		return exitOK
+	case "probe":
+		return runProbe([]string{"-h"})
+	case "compare":
+		return runCompare([]string{"-h"})
+	case "from-curl":
+		return runFromCurl([]string{"-h"})
+	case "selftest":
+		return runSelftest([]string{"-h"})
+	case "update":
+		return runUpdate([]string{"-h"})
+	case "completion":
+		return runCompletion([]string{"-h"})
+	case "version":
+		fmt.Fprintln(os.Stdout, "hammer version — print the hammer version and exit")
+		return exitOK
+	default:
+		fmt.Fprintf(os.Stderr, "Error: unknown help topic %q\nRun 'hammer help' for available commands.\n", args[0])
+		return exitUsage
+	}
 }
 
 // DryRunSample represents one rendered request preview produced by -dry-run.
@@ -372,6 +408,7 @@ func run() int {
 		debug              bool
 		quiet              bool
 		output             string
+		asJSON             bool
 		statsAddr          string
 		extraOKList        string
 		jsonOut            string
@@ -420,6 +457,7 @@ func run() int {
 	flag.BoolVar(&debug, "debug", false, "verbose request/response logging")
 	flag.BoolVar(&quiet, "quiet", false, "suppress the per-second progress monitor and info logs")
 	flag.StringVar(&output, "output", "text", "final report format: text (human) or json (machine-readable, to stdout)")
+	flag.BoolVar(&asJSON, "json", false, "emit final report as JSON to stdout (alias for -output json)")
 	flag.StringVar(&statsAddr, "stats-addr", "", "address to serve live /stats and /metrics endpoints on (empty disables)")
 	flag.StringVar(&extraOKList, "ok", "", "extra status codes treated as success (comma-separated, e.g. \"404,409\")")
 	flag.StringVar(&jsonOut, "json-out", "", "also write the structured JSON report to this file path")
@@ -449,6 +487,9 @@ func run() int {
 	default:
 		fmt.Fprintf(os.Stderr, "Error: -output must be \"text\" or \"json\", got %q\n", output)
 		return exitUsage
+	}
+	if asJSON {
+		output = "json"
 	}
 	if rps <= 0 {
 		fmt.Fprintln(os.Stderr, "Error: -rps must be positive")
@@ -490,7 +531,7 @@ func run() int {
 		fmt.Fprintln(os.Stderr, "Error: -max-concurrency must be non-negative")
 		return exitUsage
 	}
-	if maxErrorRate > 1 || (maxErrorRate < 0 && maxErrorRate != -1) {
+	if math.IsNaN(maxErrorRate) || math.IsInf(maxErrorRate, 0) || maxErrorRate > 1 || (maxErrorRate < 0 && maxErrorRate != -1) {
 		fmt.Fprintln(os.Stderr, "Error: -max-error-rate must be in [0,1] (or -1 to disable)")
 		return exitUsage
 	}
@@ -698,7 +739,7 @@ func run() int {
 	// -max-concurrency semaphore never stalls live logging.
 	var monWg sync.WaitGroup
 	monitorDone := make(chan struct{})
-	if !quiet {
+	if !quiet && parentCtx.Err() == nil {
 		rateLabel := fmt.Sprintf("%d rps", rps)
 		if len(stages) > 0 {
 			rateLabel = fmt.Sprintf("staged (%s)", stagesRaw)

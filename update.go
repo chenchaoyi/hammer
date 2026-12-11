@@ -98,6 +98,10 @@ func runUpdate(args []string) int {
 		// flag already printed the error and usage.
 		return exitUsage
 	}
+	if fs.NArg() > 0 {
+		fmt.Fprintf(os.Stderr, "Error: unexpected positional argument %q\n", fs.Arg(0))
+		return exitUsage
+	}
 	switch opt.output {
 	case "text", "json":
 	default:
@@ -107,6 +111,13 @@ func runUpdate(args []string) int {
 	wantJSON := opt.asJSON || opt.output == "json"
 	if opt.mirrorMode == "" {
 		opt.mirrorMode = "auto"
+	}
+	switch {
+	case opt.mirrorMode == "auto", opt.mirrorMode == "github", opt.mirrorMode == "ghproxy",
+		strings.HasPrefix(opt.mirrorMode, "http://"), strings.HasPrefix(opt.mirrorMode, "https://"):
+	default:
+		fmt.Fprintf(os.Stderr, "Error: unknown -mirror value %q (expected auto, github, ghproxy, or http(s)://proxy/)\n", opt.mirrorMode)
+		return exitUsage
 	}
 
 	colorErr = colorEnabled(os.Stderr)

@@ -84,6 +84,7 @@ EOF
   - `status_codes` + `network_errors` (includes `"assertion"` for body mismatches) + `error_samples` (top 5 deduplicated error messages).
   - `per_call`: per-endpoint `name`, `count`, `errors`, `p50_ms`/`p95_ms`/`p99_ms` — pinpoint which endpoint degraded.
   - `checks`: `{passed, results: [{name, limit, actual, unit, ok, reason?}]}`.
+- Every JSON-producing command (`hammer`, `probe`, `compare`, `selftest`, `update -check`) accepts `-json` as a shorthand alias for `-output json`.
 - Full JSON schemas: see `docs/json-schema.md`.
 
 ## 6. Guardrails

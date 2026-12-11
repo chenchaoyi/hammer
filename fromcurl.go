@@ -6,8 +6,10 @@ import (
 	"flag"
 	"fmt"
 	"io"
+	"math"
 	"os"
 	"sort"
+	"strconv"
 	"strings"
 
 	"github.com/chenchaoyi/hammer/profile"
@@ -16,6 +18,7 @@ import (
 type parsedCurl struct {
 	Call     *profile.Call
 	Insecure bool
+	Proxy    string
 }
 
 func runFromCurl(args []string) int {
@@ -51,8 +54,8 @@ Options:
 		}
 		return exitUsage
 	}
-	if *weight <= 0 {
-		fmt.Fprintln(os.Stderr, "Error: -weight must be positive")
+	if math.IsNaN(*weight) || math.IsInf(*weight, 0) || *weight <= 0 {
+		fmt.Fprintln(os.Stderr, "Error: -weight must be a finite positive number")
 		return exitUsage
 	}
 	switch *format {
@@ -112,7 +115,8 @@ Options:
 }
 
 // splitShellWords splits a POSIX-style shell command string, handling single
-// quotes, double quotes, backslash escapes, and `\<newline>` continuations.
+// quotes, double quotes, bash ANSI-C quotes ($'...'), backslash escapes, and
+// `\<newline>` continuations.
 func splitShellWords(s string) ([]string, error) {
 	// Normalize line continuations first.
 	s = strings.ReplaceAll(s, "\\\r\n", " ")
@@ -123,10 +127,60 @@ func splitShellWords(s string) ([]string, error) {
 	inToken := false
 	inSingle := false
 	inDouble := false
+	inDollarSingle := false
 
 	for i := 0; i < len(s); i++ {
 		ch := s[i]
 		switch {
+		case inDollarSingle:
+			if ch == '\'' {
+				inDollarSingle = false
+			} else if ch == '\\' && i+1 < len(s) {
+				i++
+				switch s[i] {
+				case 'n':
+					cur.WriteByte('\n')
+				case 'r':
+					cur.WriteByte('\r')
+				case 't':
+					cur.WriteByte('\t')
+				case 'a':
+					cur.WriteByte('\a')
+				case 'b':
+					cur.WriteByte('\b')
+				case 'f':
+					cur.WriteByte('\f')
+				case 'v':
+					cur.WriteByte('\v')
+				case 'e', 'E':
+					cur.WriteByte(0x1b)
+				case '\'', '"', '\\':
+					cur.WriteByte(s[i])
+				case 'x':
+					if i+2 < len(s) {
+						if v, err := strconv.ParseUint(s[i+1:i+3], 16, 8); err == nil {
+							cur.WriteByte(byte(v))
+							i += 2
+							continue
+						}
+					}
+					cur.WriteString(`\x`)
+				case 'u':
+					if i+4 < len(s) {
+						if v, err := strconv.ParseUint(s[i+1:i+5], 16, 32); err == nil {
+							cur.WriteRune(rune(v))
+							i += 4
+							continue
+						}
+					}
+					cur.WriteString(`\u`)
+				default:
+					cur.WriteByte('\\')
+					cur.WriteByte(s[i])
+				}
+			} else {
+				cur.WriteByte(ch)
+			}
 		case inSingle:
 			if ch == '\'' {
 				inSingle = false
@@ -155,6 +209,15 @@ func splitShellWords(s string) ([]string, error) {
 					cur.Reset()
 					inToken = false
 				}
+			case '$':
+				if i+1 < len(s) && s[i+1] == '\'' {
+					inDollarSingle = true
+					inToken = true
+					i++
+				} else {
+					cur.WriteByte(ch)
+					inToken = true
+				}
 			case '\'':
 				inSingle = true
 				inToken = true
@@ -173,7 +236,7 @@ func splitShellWords(s string) ([]string, error) {
 			}
 		}
 	}
-	if inSingle || inDouble {
+	if inSingle || inDouble || inDollarSingle {
 		return nil, fmt.Errorf("unterminated quote in curl command")
 	}
 	if inToken {
@@ -199,7 +262,9 @@ func parseCurlTokens(tokens []string) (*parsedCurl, error) {
 		bodyParts  []string
 		headers    = map[string]string{}
 		insecure   bool
+		proxyURL   string
 		hasBodyOpt bool
+		forceGet   bool
 	)
 
 	nextVal := func(i *int, opt string) (string, error) {
@@ -287,18 +352,27 @@ func parseCurlTokens(tokens []string) (*parsedCurl, error) {
 				return nil, err
 			}
 			headers["Referer"] = v
+		case tok == "-x" || tok == "--proxy":
+			v, err := getVal(tok)
+			if err != nil {
+				return nil, err
+			}
+			proxyURL = v
 		case tok == "-k" || tok == "--insecure":
 			insecure = true
 		case tok == "-I" || tok == "--head":
 			method = "HEAD"
 		case tok == "-G" || tok == "--get":
-			method = "GET"
+			forceGet = true
+			if method == "" {
+				method = "GET"
+			}
 		case tok == "--compressed" || tok == "-s" || tok == "--silent" || tok == "-S" || tok == "--show-error" ||
 			tok == "-L" || tok == "--location" || tok == "-i" || tok == "--include" || tok == "-v" || tok == "--verbose":
 			// Common harmless curl flags; ignore cleanly.
 		case strings.HasPrefix(tok, "-"):
 			// Unknown curl option: skip flag (and skip following arg if it takes a value for known curl flags).
-			if !hasInline && (tok == "-o" || tok == "--output" || tok == "-m" || tok == "--max-time" || tok == "--connect-timeout" || tok == "-x" || tok == "--proxy") {
+			if !hasInline && (tok == "-o" || tok == "--output" || tok == "-m" || tok == "--max-time" || tok == "--connect-timeout") {
 				_, _ = nextVal(&i, tok)
 			}
 		default:
@@ -320,6 +394,14 @@ func parseCurlTokens(tokens []string) (*parsedCurl, error) {
 	}
 
 	body := strings.Join(bodyParts, "&")
+	if forceGet && body != "" {
+		sep := "?"
+		if strings.Contains(targetURL, "?") {
+			sep = "&"
+		}
+		targetURL = targetURL + sep + body
+		body = ""
+	}
 	call := &profile.Call{
 		Weight: 1,
 		Method: method,
@@ -329,7 +411,7 @@ func parseCurlTokens(tokens []string) (*parsedCurl, error) {
 	if len(headers) > 0 {
 		call.Headers = headers
 	}
-	return &parsedCurl{Call: call, Insecure: insecure}, nil
+	return &parsedCurl{Call: call, Insecure: insecure, Proxy: proxyURL}, nil
 }
 
 func shellQuote(s string) string {
@@ -339,7 +421,11 @@ func shellQuote(s string) string {
 func formatHammerCommand(p *parsedCurl) string {
 	parts := []string{"hammer", "-url", shellQuote(p.Call.URL)}
 	if p.Call.Method != "" && p.Call.Method != "GET" {
-		parts = append(parts, "-method", p.Call.Method)
+		m := p.Call.Method
+		if strings.ContainsAny(m, " \t\n'\"\\$`|&;<>()") {
+			m = shellQuote(m)
+		}
+		parts = append(parts, "-method", m)
 	}
 	keys := make([]string, 0, len(p.Call.Headers))
 	for k := range p.Call.Headers {
@@ -351,6 +437,9 @@ func formatHammerCommand(p *parsedCurl) string {
 	}
 	if p.Call.Body != "" {
 		parts = append(parts, "-body", shellQuote(p.Call.Body))
+	}
+	if p.Proxy != "" {
+		parts = append(parts, "-proxy", shellQuote(p.Proxy))
 	}
 	if p.Insecure {
 		parts = append(parts, "-insecure")

@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"log"
+	"math"
 	"os"
 	"os/signal"
 	"syscall"
@@ -179,7 +180,7 @@ Options:
 		fmt.Fprintln(os.Stderr, "Error: -step-duration and -timeout must be positive; -warmup, -drain, -max-concurrency non-negative")
 		return exitUsage
 	}
-	if maxErrorRate > 1 || (maxErrorRate < 0 && maxErrorRate != -1) {
+	if math.IsNaN(maxErrorRate) || math.IsInf(maxErrorRate, 0) || maxErrorRate > 1 || (maxErrorRate < 0 && maxErrorRate != -1) {
 		fmt.Fprintln(os.Stderr, "Error: -max-error-rate must be in [0,1] (or -1 to disable)")
 		return exitUsage
 	}
@@ -494,15 +495,19 @@ func renderProbeText(w io.Writer, rep *ProbeReport) {
 	fmt.Fprintln(w)
 	fmt.Fprintf(w, "%s (%s)\n", po("=== Capacity Probe ===", cOrange, cBold), rep.Mode)
 	fmt.Fprintf(w, "%s %s\n\n", po("Target:", cDim), rep.Target)
-	fmt.Fprintf(w, "  %-10s %10s %10s %10s %10s %8s\n",
-		po("TargetRPS", cDim), po("Achieved", cDim), po("ErrRate", cDim),
-		po("p95 (ms)", cDim), po("p99 (ms)", cDim), po("Result", cDim))
+	fmt.Fprintf(w, "  %s %s %s %s %s %s\n",
+		po(fmt.Sprintf("%-10s", "TargetRPS"), cDim),
+		po(fmt.Sprintf("%10s", "Achieved"), cDim),
+		po(fmt.Sprintf("%10s", "ErrRate"), cDim),
+		po(fmt.Sprintf("%10s", "p95 (ms)"), cDim),
+		po(fmt.Sprintf("%10s", "p99 (ms)"), cDim),
+		po(fmt.Sprintf("%8s", "Result"), cDim))
 	for _, s := range rep.Steps {
-		res := po("PASS", cGreen)
+		res := po(fmt.Sprintf("%8s", "PASS"), cGreen)
 		if !s.Passed {
-			res = po("FAIL", cRed)
+			res = po(fmt.Sprintf("%8s", "FAIL"), cRed)
 		}
-		fmt.Fprintf(w, "  %-10d %10.1f %9.2f%% %10.2f %10.2f %8s\n",
+		fmt.Fprintf(w, "  %-10d %10.1f %9.2f%% %10.2f %10.2f %s\n",
 			s.TargetRPS, s.AchievedRPS, s.ErrorRate*100, s.P95Ms, s.P99Ms, res)
 	}
 	fmt.Fprintln(w)

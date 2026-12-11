@@ -114,5 +114,83 @@ func TestRunFromCurl_profileAndCmdAndStdin(t *testing.T) {
 		if code := runFromCurl([]string{"-weight", "0", "--", "curl", "https://x"}); code != exitUsage {
 			t.Errorf("zero weight exit=%d; want 2", code)
 		}
+		if code := runFromCurl([]string{"-weight", "NaN", "--", "curl", "https://x"}); code != exitUsage {
+			t.Errorf("NaN weight exit=%d; want 2", code)
+		}
+		if code := runFromCurl([]string{"-weight", "+Inf", "--", "curl", "https://x"}); code != exitUsage {
+			t.Errorf("+Inf weight exit=%d; want 2", code)
+		}
+	})
+}
+
+func TestFromCurl_DollarSingleQuote_GetQuery_AndProxy(t *testing.T) {
+	t.Run("ANSI-C $'...' quoting from Chrome DevTools", func(t *testing.T) {
+		in := `curl 'https://api.example.com/v1/items' -H 'Content-Type: application/json' --data-raw $'{"msg":"line1\nline2","q":"it\'s \x41\u0042"}'`
+		toks, err := splitShellWords(in)
+		if err != nil {
+			t.Fatalf("splitShellWords: %v", err)
+		}
+		parsed, err := parseCurlTokens(toks)
+		if err != nil {
+			t.Fatalf("parseCurlTokens: %v", err)
+		}
+		wantBody := "{\"msg\":\"line1\nline2\",\"q\":\"it's AB\"}"
+		if parsed.Call.Body != wantBody {
+			t.Errorf("Body = %q; want %q", parsed.Call.Body, wantBody)
+		}
+		if parsed.Call.Method != "POST" {
+			t.Errorf("Method = %q; want POST", parsed.Call.Method)
+		}
+	})
+
+	t.Run("-G/--get appends -d data to URL query string", func(t *testing.T) {
+		toks, err := splitShellWords(`curl -G https://api.example.com/search -d 'q=hammer' -d 'limit=10'`)
+		if err != nil {
+			t.Fatal(err)
+		}
+		parsed, err := parseCurlTokens(toks)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if parsed.Call.Method != "GET" {
+			t.Errorf("Method = %q; want GET", parsed.Call.Method)
+		}
+		if parsed.Call.URL != "https://api.example.com/search?q=hammer&limit=10" {
+			t.Errorf("URL = %q", parsed.Call.URL)
+		}
+		if parsed.Call.Body != "" {
+			t.Errorf("Body = %q; want empty for -G", parsed.Call.Body)
+		}
+
+		// When URL already has query params, join with &.
+		toks2, err := splitShellWords(`curl --get 'https://api.example.com/search?v=2' -d 'q=go'`)
+		if err != nil {
+			t.Fatal(err)
+		}
+		parsed2, err := parseCurlTokens(toks2)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if parsed2.Call.URL != "https://api.example.com/search?v=2&q=go" || parsed2.Call.Body != "" {
+			t.Errorf("got URL=%q Body=%q", parsed2.Call.URL, parsed2.Call.Body)
+		}
+	})
+
+	t.Run("-x/--proxy propagates to formatHammerCommand", func(t *testing.T) {
+		toks, err := splitShellWords(`curl -x http://127.0.0.1:8888 https://api.example.com/health`)
+		if err != nil {
+			t.Fatal(err)
+		}
+		parsed, err := parseCurlTokens(toks)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if parsed.Proxy != "http://127.0.0.1:8888" {
+			t.Fatalf("Proxy = %q", parsed.Proxy)
+		}
+		cmd := formatHammerCommand(parsed)
+		if !strings.Contains(cmd, "-proxy 'http://127.0.0.1:8888'") {
+			t.Errorf("cmd missing -proxy: %s", cmd)
+		}
 	})
 }

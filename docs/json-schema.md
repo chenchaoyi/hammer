@@ -165,7 +165,7 @@ Also served live at `GET /stats?format=json` (or with `Accept: application/json`
       "weight_pct": 66.6667,
       "method": "GET",
       "url": "https://httpbin.org/get",
-      "headers": [{ "Key": "User-Agent", "Value": "hammer/v1.7.0" }]
+      "headers": [{ "Key": "User-Agent", "Value": "hammer/v1.9.0" }]
     }
   ]
 }
@@ -174,9 +174,11 @@ Also served live at `GET /stats?format=json` (or with `Accept: application/json`
 ## 5. Self-Test (`hammer selftest -output json`) & Update Check (`hammer update -check -json`)
 
 ```json
-{ "passed": true, "total": 8, "failed": 0, "results": [{ "name": "...", "ok": true, "detail": "..." }] }
+{ "passed": true, "total": 11, "failed": 0, "results": [{ "name": "...", "ok": true, "detail": "..." }] }
 ```
 
 ```json
-{ "current": "v1.7.0", "latest": "v1.7.0", "update_available": false }
+{ "current": "v1.9.0", "latest": "v1.9.0", "update_available": false }
 ```
+
+> Note: In `hammer probe` JSON output, `breaking_rps` is omitted (`omitempty`) when all steps up to `-max-rps` pass without breaking.
